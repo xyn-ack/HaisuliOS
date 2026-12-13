@@ -153,6 +153,11 @@ struct Proc {
     signals: Signals,
     /// Its threads that wait for a request to the server.
     waiters: [Waiter; MAX_WAITERS],
+    /// The thread that the last upcall for the process went to (0: none yet).
+    ///
+    /// The kernel holds one upcall per task at a time, and only the server asks for them: so
+    /// while the kernel reports that the task holds one, this is the thread that will enter it.
+    upcall_thread: u64,
 }
 
 impl Proc {
@@ -168,6 +173,7 @@ impl Proc {
         stopped: false,
         signals: Signals::DEFAULT,
         waiters: [Waiter::NONE; MAX_WAITERS],
+        upcall_thread: 0,
     };
 
     fn alive(&self) -> bool {
@@ -853,8 +859,10 @@ impl Server {
     // The kernel holds one upcall per task at a time. Further caught signals stay pending until
     // the process next talks to the server, which at the latest is when the handler returns
     // (`OP_SIGRETURN`). An upcall may also be posted while the process has a request queued here
-    // that the server has not received yet; the handler then runs when that request returns, so
-    // a `pause` or `wait4` that finds an upcall waiting returns at once (`end_wait_for_upcall`).
+    // that the server has not received yet; if the kernel gave it to the thread that made the
+    // request, the handler runs when that request returns, so a `pause` or `wait4` that finds its
+    // own thread's upcall waiting returns at once (`end_wait_for_upcall`). One that finds another
+    // thread's upcall waits on: the handler does not run in its thread.
     //
     // A stopped process only reacts to SIGKILL and SIGCONT; everything else stays pending until
     // it is continued.
@@ -1012,9 +1020,10 @@ impl Server {
             p.signals.blocked.bits(),
             restart | thread.map_or(0, |_| upcall::THREAD),
         ];
-        if sys::task_upcall(thread.unwrap_or(p.tid), &request).is_err() {
+        let Ok(taker) = sys::task_upcall(thread.unwrap_or(p.tid), &request) else {
             return false;
-        }
+        };
+        p.upcall_thread = taker;
         p.signals.pending.remove(sig);
         p.signals.blocked = p.signals.blocked.union(act.blocks_while_handling(sig));
         if act.flags & SA_RESETHAND != 0 {
@@ -1041,13 +1050,22 @@ impl Server {
     }
 
     /// Ends the `pause` or `wait4` that thread `thread` of process `i` is about to sleep in if
-    /// the kernel still holds an upcall for the process.
+    /// the kernel still holds an upcall for that thread.
     ///
     /// That happens when a signal was turned into an upcall while the request was queued, not
-    /// yet received: the handler runs when the request returns, so it must not sleep.
+    /// yet received, and the kernel picked this thread for it: the handler runs when the request
+    /// returns, so it must not sleep.
+    ///
+    /// An upcall that another thread holds leaves the wait alone: that thread runs the handler,
+    /// and POSIX ends a `pause` (or `wait4`) only for a signal handled in the waiting thread
+    /// itself. Ending it anyway made `pause` return `EINTR` with no handler run in its thread.
+    /// The next caught signal goes to the waiting thread (`enter_handler`).
     fn end_wait_for_upcall(&mut self, i: usize, thread: u64) {
         let p = &self.procs[i];
-        if p.alive() && sys::task_info(p.tid).is_ok_and(|info| info.upcall) {
+        if p.alive()
+            && p.upcall_thread == thread
+            && sys::task_info(p.tid).is_ok_and(|info| info.upcall)
+        {
             self.interrupt_wait(i, thread);
         }
     }
