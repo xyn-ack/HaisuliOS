@@ -10,8 +10,9 @@
 //!
 //! - Process ids, which are not task ids. Each process record names the task running it; a boot
 //!   module becomes a process under its task id, a forked child gets the lowest free pid.
-//! - Parents and children: `fork` copies the caller's task with the kernel's `task_fork`; the
-//!   child inherits the process group, session and signal dispositions.
+//! - Parents and children: `fork` copies the caller's task with the kernel's `task_fork`, into
+//!   a copy of its memory that the memory server makes; the child inherits the process group,
+//!   session and signal dispositions.
 //! - Exit statuses: a process that ends, by `exit`, a signal or a fault, becomes a *zombie*,
 //!   which is only a record here holding its POSIX wait status. Its task is gone at once, so a
 //!   zombie costs the kernel nothing. `wait4` reaps zombies; the end of every process is logged
@@ -24,10 +25,11 @@
 //!   `pause` or `wait4` it sleeps in here with `EINTR`. The restorer of every handler tells the
 //!   server when the handler returns ([`OP_SIGRETURN`]), with the signal mask to restore.
 //!
-//! - Programs: `execve` has the kernel replace the caller's program with one from the file system
-//!   (`task_exec`). At boot, the server also starts the system servers listed in [`SERVERS`]
-//!   (`task_spawn`), such as the console server: the ones that are not needed to get this far.
-//!   They run privileged, with no parent, like boot modules.
+//! - Programs: for `execve`, the memory server builds the address space of a program from the
+//!   file system, and the kernel makes the caller's task run it (`task_exec`). At boot, the
+//!   server also starts the system servers listed in [`SERVERS`] (`task_spawn`), such as the
+//!   console server: the ones that are not needed to get this far. They run privileged, with no
+//!   parent, like boot modules.
 //! - Keeping the system servers running (like MINIX's reincarnation server): when one dies (of a
 //!   signal, a fault or a non-zero exit status), the server starts its program again, as a new
 //!   process. One that exits with status 0 has finished, and stays ended. A server that keeps
@@ -43,8 +45,9 @@
 //!   process's (POSIX gives every thread a mask of its own; HaisuliOS does not yet).
 //!
 //! Requests come as IPC calls ([`haisuli_rt::abi::proc`]); `pause` and a blocking `wait4` are
-//! answered later, so the server never blocks on a client. It never calls another server either:
-//! it logs to the kernel debug log.
+//! answered later, so the server never blocks on a client. The only server it calls is the memory
+//! server ([`haisuli_rt::abi::mm`]), which never calls it: for the address spaces of `fork` and
+//! `execve`. It logs to the kernel debug log.
 
 #![no_std]
 #![no_main]
@@ -59,6 +62,7 @@ use haisuli_rt::abi::proc::*;
 use haisuli_rt::abi::signal::{
     NSIG, SA_RESETHAND, SA_RESTART, SIGCONT, SIGKILL, SIGSEGV, SIG_BLOCK, SIG_SETMASK, SIG_UNBLOCK,
 };
+use haisuli_rt::abi::ProgramImage;
 use haisuli_rt::abi::{proc_state, svc, task_state, upcall, ProcInfo, Termination, PID_KERNEL};
 use haisuli_rt::abi::{KMSG_TASK_EXIT, KMSG_TASK_FAULT, PROC_INFO_LEN, PROC_NAME_LEN, WNOHANG};
 use haisuli_rt::io::{BufWriter, Sink};
@@ -96,6 +100,54 @@ const STABLE_NS: u64 = 10_000_000_000;
 /// How many times in a row a system server may die soon after it started (within [`STABLE_NS`])
 /// and be restarted; after that it is given up.
 const MAX_QUICK_FAILURES: u32 = 5;
+
+/// Requests to the memory server: the address spaces of programs and of `fork`'s copies.
+mod memory {
+    use super::{ProgramImage, ARG_MAX};
+    use haisuli_rt::abi::errno::E2BIG;
+    use haisuli_rt::abi::mm::{LOAD_BLOCK, LOAD_FLAGS, LOAD_IMAGE, OP_DROP, OP_FORK, OP_LOAD};
+    use haisuli_rt::abi::svc;
+    use haisuli_rt::abi::IMAGE_LEN;
+    use haisuli_rt::sys;
+
+    /// The memory server's task.
+    fn server() -> Result<u64, i64> {
+        sys::svc_wait(svc::MM).map_err(|e| -e.0)
+    }
+
+    /// Builds the address space of the program that argument block `block` names, with
+    /// `flags` (`exec::PRIVILEGED` for a system server).
+    pub(super) fn load(block: &[u8], flags: u64) -> Result<ProgramImage, i64> {
+        let mut buf = [0u8; LOAD_BLOCK + ARG_MAX];
+        if block.len() > ARG_MAX {
+            return Err(-E2BIG);
+        }
+        buf[LOAD_FLAGS..LOAD_FLAGS + 8].copy_from_slice(&flags.to_ne_bytes());
+        buf[LOAD_BLOCK..LOAD_BLOCK + block.len()].copy_from_slice(block);
+        let len = LOAD_BLOCK + block.len();
+        sys::ipc_call(server()?, OP_LOAD, &mut buf[..len]).map_err(|e| -e.0)?;
+        let mut image = [0u8; IMAGE_LEN];
+        image.copy_from_slice(&buf[LOAD_IMAGE..LOAD_IMAGE + IMAGE_LEN]);
+        Ok(ProgramImage::from_bytes(&image))
+    }
+
+    /// Copies the memory of task `task` into a new address space, for `fork`.
+    pub(super) fn copy(task: u64) -> Result<u64, i64> {
+        let mut words = [0u8; 16];
+        words[..8].copy_from_slice(&task.to_ne_bytes());
+        sys::ipc_call(server()?, OP_FORK, &mut words).map_err(|e| -e.0)?;
+        let mut space = [0u8; 8];
+        space.copy_from_slice(&words[8..]);
+        Ok(u64::from_ne_bytes(space))
+    }
+
+    /// Gives back an address space that `load` or `copy` made and no task took.
+    pub(super) fn drop_space(space: u64) {
+        if let Ok(server) = server() {
+            let _ = sys::ipc_call(server, OP_DROP, &mut space.to_ne_bytes());
+        }
+    }
+}
 
 /// Whether a process record is in use.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -382,25 +434,29 @@ impl Server {
         })
     }
 
-    /// Adopts the tasks that the kernel started from boot modules.
+    /// Adopts the tasks that the memory server started from boot modules: init and this server.
     ///
     /// They are the only tasks not created by the server, and they are all there before it
-    /// registers: the kernel creates no tasks later. Each becomes a process under its task id,
-    /// with no parent, leading its own session and process group.
+    /// registers: the memory server starts them one after the other, and no tasks later. Each
+    /// becomes a process with no parent, leading its own session and process group, with pids
+    /// from 1 on in the order they started: init is pid 1. The memory server is no process.
     fn adopt_boot_tasks(&mut self) {
+        let mm = sys::svc_lookup(svc::MM).unwrap_or(0);
         let mut slots = self.procs.iter_mut();
-        for tid in 1..=MAX_PROCS as u64 {
+        let mut pid = 0;
+        for tid in (1..=MAX_PROCS as u64).filter(|&tid| tid != mm) {
             let Ok(info) = sys::task_info(tid) else {
                 continue;
             };
             let Some(p) = slots.next() else {
                 break;
             };
+            pid += 1;
             *p = Proc {
                 life: Life::Alive,
-                pid: tid,
-                pgid: tid,
-                sid: tid,
+                pid,
+                pgid: pid,
+                sid: pid,
                 tid,
                 name: info.name,
                 ..Proc::UNUSED
@@ -525,9 +581,16 @@ impl Server {
             return -EAGAIN;
         };
         let parent = self.procs[i];
-        let tid = match sys::task_fork(client) {
+        let space = match memory::copy(parent.tid) {
+            Ok(space) => space,
+            Err(e) => return e,
+        };
+        let tid = match sys::task_fork(client, space) {
             Ok(tid) => tid,
-            Err(e) => return -e.0,
+            Err(e) => {
+                memory::drop_space(space);
+                return -e.0;
+            }
         };
         self.procs[slot] = Proc {
             life: Life::Alive,
@@ -559,7 +622,12 @@ impl Server {
             Err(e) => return Some(-e.0),
         }
         // Never privileged: only the servers that the server starts are.
-        if let Err(e) = sys::task_exec(client, block, 0) {
+        let image = match memory::load(block, 0) {
+            Ok(image) => image,
+            Err(e) => return Some(e),
+        };
+        if let Err(e) = sys::task_exec(client, &image, 0) {
+            memory::drop_space(image.space);
             return Some(-e.0);
         }
         let p = &mut self.procs[i];
@@ -682,8 +750,14 @@ impl Server {
         };
         let mut block = [0u8; ARG_MAX];
         let started = exec::build(path, &[path], &[], &mut block)
-            .map_err(|e| -e)
-            .and_then(|len| sys::task_spawn(&block[..len], exec::PRIVILEGED).map_err(|e| e.0));
+            .and_then(|len| memory::load(&block[..len], exec::PRIVILEGED))
+            .and_then(|image| {
+                sys::task_spawn(&image, exec::PRIVILEGED).map_err(|e| {
+                    memory::drop_space(image.space);
+                    -e.0
+                })
+            })
+            .map_err(|e| -e);
         let tid = match started {
             Ok(tid) => tid,
             Err(e) => {

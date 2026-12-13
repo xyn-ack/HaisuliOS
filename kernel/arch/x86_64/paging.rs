@@ -92,4 +92,20 @@ impl PageTables for Paging {
             cpu::set_page_table(root);
         }
     }
+
+    // x86 CPUs forget translations only for themselves: the kernel interrupts the others.
+    const BROADCAST_INVALIDATION: bool = false;
+
+    fn sync_tables() {
+        // Page-table writes are ordinary stores, which the walker sees in order.
+    }
+
+    fn invalidate_local() {
+        // Reloading CR3 forgets every translation that is not global, and user pages never are.
+        cpu::set_page_table(cpu::page_table());
+    }
+
+    fn invalidate_everywhere() {
+        unreachable!("x86 has no broadcast invalidation");
+    }
 }

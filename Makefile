@@ -12,7 +12,7 @@ ELF     := $(REL)/haisulios
 
 # Programs in the ramdisk, by directory.
 SBIN     := console
-BIN      := echo true false nproc probe_test smp_test
+BIN      := echo true false nproc probe_test smp_test mm_test
 
 # CPUs of the machine that `make run` boots (up to 16).
 CPUS ?= 1
@@ -52,17 +52,18 @@ else
   $(error ARCH must be x86_64 or aarch64, not $(ARCH))
 endif
 
-# Boot modules, in order: init (pid 1) and the process server, which implements
-# POSIX processes and exec: what it takes to load programs from the file system.
-# Everything else is in the ramdisk, a ustar archive that the kernel unpacks
-# into its RAM file system: rootfs/ (/etc/motd, /etc/servers), the system
-# servers in /sbin (started by the process server, see /etc/servers) and the
-# programs in /bin.
-PROGRAMS := $(BUILD)/init $(BUILD)/proc
+# Boot modules, in order: the memory server, which the kernel starts first and
+# hands the machine's memory to, and which starts the next two; init (pid 1);
+# and the process server, which implements POSIX processes and exec: what it
+# takes to load programs from the file system. Everything else is in the
+# ramdisk, a ustar archive that the kernel unpacks into its RAM file system:
+# rootfs/ (/etc/motd, /etc/servers), the system servers in /sbin (started by
+# the process server, see /etc/servers) and the programs in /bin.
+PROGRAMS := $(BUILD)/mm $(BUILD)/init $(BUILD)/proc
 RAMDISK  := $(BUILD)/initrd.tar
 ifeq ($(ARCH),x86_64)
   # Multiboot passes any number of modules.
-  MODULES := $(BUILD)/init,$(BUILD)/proc,$(RAMDISK)
+  MODULES := $(BUILD)/mm,$(BUILD)/init,$(BUILD)/proc,$(RAMDISK)
 else
   # The Linux boot protocol passes one initrd: a ustar archive of the modules, in order.
   BUNDLE  := $(BUILD)/boot.tar
@@ -77,7 +78,7 @@ QEMU_FLAGS := $(MACHINE) -kernel $(IMG) -initrd "$(MODULES)" -m 128M -smp $(CPUS
               -display none -nic none -no-reboot
 
 # The user crates, which build for every architecture.
-USER_CRATES := haisuli-abi haisuli-rt init proc console coreutils probe_test smp_test
+USER_CRATES := haisuli-abi haisuli-rt mm init proc console coreutils probe_test smp_test mm_test
 
 .PHONY: all build run debug check portcheck rustfmt rustfmtcheck clean
 
@@ -99,7 +100,7 @@ $(IMG): build
 
 # The modules in boot order (not sorted).
 $(BUNDLE): $(PROGRAMS) $(RAMDISK)
-	tar --format=ustar --owner=0 --group=0 -C $(BUILD) -cf $@ init proc initrd.tar
+	tar --format=ustar --owner=0 --group=0 -C $(BUILD) -cf $@ mm init proc initrd.tar
 endif
 
 # User programs are loaded by the kernel's own ELF loader: copied as-is.

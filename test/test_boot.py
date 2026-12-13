@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: MIT
 """Boot tests.
 
-Checks that the kernel starts init and the process server, that the process server starts the
-console server from the file system, and that init shows /etc/motd.
+Checks that the kernel starts the memory server, which starts init and the process server, that
+the process server starts the console server from the file system, and that init shows
+/etc/motd.
 """
 import os
 import re
@@ -20,10 +21,12 @@ def version():
 def test_kernel_starts_init_and_console_server(sh):
     out = sh.boot_output
     assert out.startswith(f"HaisuliOS {version()} - {Config.arch.name} microkernel\n")
-    # The kernel starts tasks; the process server makes processes of them.
-    # The kernel unpacks the ramdisk into its file system; init is not handed a copy.
-    assert re.search(r"^\[kernel\] started task 1 \(init\): \d+ KiB image$", out, re.M)
-    assert re.search(r"^\[kernel\] started task 2 \(proc\): \d+ KiB image$", out, re.M)
+    # The kernel starts the memory server, which starts the other boot modules; the process
+    # server makes processes of them. The kernel unpacks the ramdisk into its file system; init
+    # is not handed a copy.
+    assert re.search(r"^\[kernel\] started task 1 \(mm\): \d+ KiB image$", out, re.M)
+    assert re.search(r"^\[mm\] started task 2 \(init\): \d+ KiB image$", out, re.M)
+    assert re.search(r"^\[mm\] started task 3 \(proc\): \d+ KiB image$", out, re.M)
     # The console server is not a boot module: the process server starts it from the file
     # system, as /etc/servers says.
     assert "(console): " not in out
@@ -36,7 +39,7 @@ def test_kernel_starts_init_and_console_server(sh):
 # Servers log to the same serial line, so their lines can appear anywhere: also between the motd
 # and the prompt, even between two pieces of the motd (on several CPUs, they run at the same time
 # as init).
-LOG_LINE = re.compile(r"\[(?:kernel|proc|console)\] [^\n]*\n")
+LOG_LINE = re.compile(r"\[(?:kernel|mm|proc|console)\] [^\n]*\n")
 
 
 def test_motd_is_shown_before_the_first_prompt(sh):

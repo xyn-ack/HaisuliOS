@@ -182,4 +182,19 @@ impl PageTables for Paging {
             cpu::set_user_root(root);
         }
     }
+
+    // `TLBI VMALLE1IS` reaches every CPU.
+    const BROADCAST_INVALIDATION: bool = true;
+
+    fn sync_tables() {
+        cpu::sync_tables();
+    }
+
+    fn invalidate_local() {
+        cpu::invalidate_local();
+    }
+
+    fn invalidate_everywhere() {
+        cpu::invalidate_everywhere();
+    }
 }

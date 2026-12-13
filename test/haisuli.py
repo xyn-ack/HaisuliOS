@@ -78,7 +78,7 @@ class Config:
     arch = ARCHES["x86_64"]
     qemu = "qemu-system-x86_64"
     kernel = "build/haisulios.elf32"
-    modules = "build/init,build/proc,build/initrd.tar"
+    modules = "build/mm,build/init,build/proc,build/initrd.tar"
     timeout = 15.0  # Seconds to wait for any expected output.
     cpus = None  # CPUs of a machine whose test does not ask for a number (None: QEMU's default, 1).
 

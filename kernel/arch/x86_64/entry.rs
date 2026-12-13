@@ -252,9 +252,58 @@ isr\n:
 .irp n, 0,1,2,3,4,5,6,7,9,15,16,18,19,20,22,23,24,25,26,27,28,31
     ISR_NOERR \n
 .endr
-.irp n, 8,10,11,12,13,14,17,21,29,30
+.irp n, 8,10,11,12,13,17,21,29,30
     ISR_ERR \n
 .endr
+
+# A page fault (#PF, 14, with an error code) from user mode is the memory server's to resolve:
+# the handler may block until it has, and then returns to the faulting instruction. The stub
+# puts the error code in rax and rax where a `TrapFrame` has it, so the frame is a `TrapFrame`
+# at the top of the thread's kernel stack, as for a system call. From kernel mode, it is a bug.
+.global isr14
+isr14:
+    test byte ptr [rsp + 16], 3 # from user mode (the CPL of the saved cs)?
+    jz 3f
+    xchg [rsp], rax             # the error code for rax
+    push rbx
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push rbp
+    push r8
+    push r9
+    push r10
+    push r11
+    push r12
+    push r13
+    push r14
+    push r15
+    swapgs
+    cld
+    mov rdi, rsp                # &mut TrapFrame (20 words: rsp stays 16-byte aligned)
+    mov rsi, rax                # the error code
+    call {page_fault}
+    swapgs
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rbp
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rbx
+    pop rax
+    iretq
+3:
+    push 14
+    jmp isr_common
 
 isr_common:
     test byte ptr [rsp + 24], 3 # from user mode (the CPL of the saved cs)?
@@ -269,6 +318,7 @@ isr_common:
 .popsection
 "#,
     handler = sym super::idt::exception_handler,
+    page_fault = sym super::idt::page_fault_handler,
 );
 
 // ---- Hardware interrupts -----------------------------------------------------------

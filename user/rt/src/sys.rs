@@ -18,10 +18,14 @@
 use crate::abi::device::{DeviceInfo, DEVICE_INFO_LEN};
 use crate::abi::errno::{EINTR, EINVAL};
 use crate::abi::fcntl::{AT_FDCWD, F_DUPFD, F_GETFD, PATH_MAX};
+use crate::abi::mman::{MAP_ANONYMOUS, VM_SPARES};
 use crate::abi::proc::*;
 use crate::abi::signal::{SA_RESTORER, SIG_DFL, SIG_IGN};
 use crate::abi::time::{CLOCK_MONOTONIC, NSEC_PER_SEC, TIMESPEC_LEN};
-use crate::abi::{exec, nr, svc, upcall, ProcInfo, TaskInfo, PROC_INFO_LEN, TASK_INFO_LEN};
+use crate::abi::{
+    exec, ipc_args, nr, svc, upcall, ProcInfo, TaskInfo, PROC_INFO_LEN, TASK_INFO_LEN,
+};
+use crate::abi::{ProgramImage, IMAGE_LEN, PROC_NAME_LEN};
 use crate::arch;
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -101,9 +105,21 @@ enum Sys<'a> {
         out: &'a mut [u8; TIMESPEC_LEN],
     },
     Mmap {
+        addr: u64,
+        len: u64,
+        prot: u64,
+        flags: u64,
+    },
+    Munmap {
+        addr: u64,
+        len: u64,
+    },
+    Mprotect {
+        addr: u64,
         len: u64,
         prot: u64,
     },
+    Brk(u64),
     IpcSend {
         dest: u64,
         a: u64,
@@ -130,6 +146,11 @@ enum Sys<'a> {
         offset: usize,
         src: &'a [u8],
     },
+    /// The kernel fills `out`.
+    IpcArgs {
+        client: u64,
+        out: &'a mut [u8; ipc_args::WORDS * 8],
+    },
     IrqBind(u64),
     IrqAck(u64),
     SvcRegister(u64),
@@ -139,7 +160,10 @@ enum Sys<'a> {
     SerialWrite(&'a [u8]),
     TaskSelf,
     TaskExit,
-    TaskFork(u64),
+    TaskFork {
+        tid: u64,
+        space: u64,
+    },
     TaskKill(u64),
     TaskStop(u64),
     TaskCont(u64),
@@ -153,17 +177,18 @@ enum Sys<'a> {
         tid: u64,
         buf: &'a mut [u8; TASK_INFO_LEN],
     },
-    /// The kernel only reads `block`.
+    /// The kernel only reads `image`.
     TaskExec {
         tid: u64,
-        block: &'a [u8],
+        image: &'a [u8; IMAGE_LEN],
         flags: u64,
     },
-    /// The kernel only reads `block`.
+    /// The kernel only reads `image`.
     TaskSpawn {
-        block: &'a [u8],
+        image: &'a [u8; IMAGE_LEN],
         flags: u64,
     },
+    TaskSpace(u64),
     PowerOff,
     /// The kernel fills `buf` with a serialised `DeviceInfo`.
     DeviceInfo {
@@ -171,6 +196,69 @@ enum Sys<'a> {
         buf: &'a mut [u8; DEVICE_INFO_LEN],
     },
     DeviceGrant(u64),
+    VmSpaceNew(u64),
+    /// The kernel writes up to `out.len()` frames.
+    VmSpaceDestroy {
+        space: u64,
+        out: &'a mut [u64],
+    },
+    /// The kernel reads `frames`, and reads and writes `spares`.
+    VmMap {
+        space: u64,
+        addr: u64,
+        frames: &'a [u64],
+        prot: u64,
+        spares: &'a mut [u64; VM_SPARES],
+    },
+    /// The kernel writes up to `out.len()` frames (`out.len()` pages are unmapped).
+    VmUnmap {
+        space: u64,
+        addr: u64,
+        out: &'a mut [u64],
+    },
+    VmProtect {
+        space: u64,
+        addr: u64,
+        count: u64,
+        prot: u64,
+    },
+    /// The kernel writes up to `out.len()` pairs.
+    VmWalk {
+        space: u64,
+        addr: u64,
+        end: u64,
+        out: &'a mut [[u64; 2]],
+    },
+    /// The kernel reads and writes `spares`.
+    VmMapDevice {
+        space: u64,
+        addr: u64,
+        device: u64,
+        spares: &'a mut [u64; VM_SPARES],
+    },
+    /// The kernel only reads `data`.
+    FrameWrite {
+        frame: u64,
+        offset: u64,
+        data: &'a [u8],
+    },
+    FrameCopy {
+        dst: u64,
+        src: u64,
+    },
+    /// The kernel writes up to `out.len()` ranges.
+    MemRanges(&'a mut [[u64; 2]]),
+    /// The kernel fills `out`.
+    ModuleInfo {
+        index: u64,
+        out: &'a mut [u8; 8 + PROC_NAME_LEN],
+    },
+    /// The kernel writes up to `buf.len()` bytes.
+    ModuleRead {
+        index: u64,
+        offset: u64,
+        buf: &'a mut [u8],
+    },
 }
 
 fn invoke(call: Sys<'_>) -> i64 {
@@ -183,53 +271,62 @@ fn invoke(call: Sys<'_>) -> i64 {
     let (n, args) = match call {
         Sys::Read { fd, buf } => {
             let (p, l) = rw(buf);
-            (nr::READ, [fd, p, l, 0])
+            (nr::READ, [fd, p, l, 0, 0, 0])
         }
         Sys::Write { fd, buf } => {
             let (p, l) = ro(buf);
-            (nr::WRITE, [fd, p, l, 0])
+            (nr::WRITE, [fd, p, l, 0, 0, 0])
         }
         Sys::OpenAt { dirfd, path, flags } => {
-            (nr::OPENAT, [dirfd, ro(path).0, flags, NEW_FILE_MODE])
+            (nr::OPENAT, [dirfd, ro(path).0, flags, NEW_FILE_MODE, 0, 0])
         }
-        Sys::Close(fd) => (nr::CLOSE, [fd, 0, 0, 0]),
-        Sys::Dup(fd) => (nr::DUP, [fd, 0, 0, 0]),
-        Sys::Dup3 { fd, newfd } => (nr::DUP3, [fd, newfd, 0, 0]),
-        Sys::DupFrom { fd, min } => (nr::FCNTL, [fd, F_DUPFD, min, 0]),
-        Sys::GetFd(fd) => (nr::FCNTL, [fd, F_GETFD, 0, 0]),
+        Sys::Close(fd) => (nr::CLOSE, [fd, 0, 0, 0, 0, 0]),
+        Sys::Dup(fd) => (nr::DUP, [fd, 0, 0, 0, 0, 0]),
+        Sys::Dup3 { fd, newfd } => (nr::DUP3, [fd, newfd, 0, 0, 0, 0]),
+        Sys::DupFrom { fd, min } => (nr::FCNTL, [fd, F_DUPFD, min, 0, 0, 0]),
+        Sys::GetFd(fd) => (nr::FCNTL, [fd, F_GETFD, 0, 0, 0, 0]),
         Sys::GetDents { fd, buf } => {
             let (p, l) = rw(buf);
-            (nr::GETDENTS64, [fd, p, l, 0])
+            (nr::GETDENTS64, [fd, p, l, 0, 0, 0])
         }
-        Sys::Yield => (nr::SCHED_YIELD, [0; 4]),
-        Sys::ThreadExit => (nr::EXIT, [0; 4]),
-        Sys::GetTid => (nr::GETTID, [0; 4]),
+        Sys::Yield => (nr::SCHED_YIELD, [0; 6]),
+        Sys::ThreadExit => (nr::EXIT, [0; 6]),
+        Sys::GetTid => (nr::GETTID, [0; 6]),
         Sys::GetCpu { cpu, node } => (
             nr::GETCPU,
-            [cpu as *mut u32 as u64, node as *mut u32 as u64, 0, 0],
+            [cpu as *mut u32 as u64, node as *mut u32 as u64, 0, 0, 0, 0],
         ),
         Sys::SchedGetAffinity(mask) => (
             nr::SCHED_GETAFFINITY,
-            [0, mask.len() as u64, mask.as_mut_ptr() as u64, 0],
+            [0, mask.len() as u64, mask.as_mut_ptr() as u64, 0, 0, 0],
         ),
-        Sys::ClockGettime { clock, out } => {
-            (nr::CLOCK_GETTIME, [clock, out.as_mut_ptr() as u64, 0, 0])
-        }
-        Sys::Mmap { len, prot } => (nr::MMAP, [0, len, prot, 0]),
-        Sys::IpcSend { dest, a, b } => (nr::IPC_SEND, [dest, a, b, 0]),
-        Sys::IpcRecv(m) => (nr::IPC_RECV, [m as *mut Message as u64, 0, 0, 0]),
+        Sys::ClockGettime { clock, out } => (
+            nr::CLOCK_GETTIME,
+            [clock, out.as_mut_ptr() as u64, 0, 0, 0, 0],
+        ),
+        Sys::Mmap {
+            addr,
+            len,
+            prot,
+            flags,
+        } => (nr::MMAP, [addr, len, prot, flags, u64::MAX, 0]),
+        Sys::Munmap { addr, len } => (nr::MUNMAP, [addr, len, 0, 0, 0, 0]),
+        Sys::Mprotect { addr, len, prot } => (nr::MPROTECT, [addr, len, prot, 0, 0, 0]),
+        Sys::Brk(addr) => (nr::BRK, [addr, 0, 0, 0, 0, 0]),
+        Sys::IpcSend { dest, a, b } => (nr::IPC_SEND, [dest, a, b, 0, 0, 0]),
+        Sys::IpcRecv(m) => (nr::IPC_RECV, [m as *mut Message as u64, 0, 0, 0, 0, 0]),
         Sys::IpcCall { dest, op, buf } => {
             let (p, l) = rw(buf);
-            (nr::IPC_CALL, [dest, op, p, l])
+            (nr::IPC_CALL, [dest, op, p, l, 0, 0])
         }
-        Sys::IpcReply { client, status } => (nr::IPC_REPLY, [client, status as u64, 0, 0]),
+        Sys::IpcReply { client, status } => (nr::IPC_REPLY, [client, status as u64, 0, 0, 0, 0]),
         Sys::IpcRead {
             client,
             offset,
             dst,
         } => {
             let (p, l) = rw(dst);
-            (nr::IPC_READ, [client, offset as u64, p, l])
+            (nr::IPC_READ, [client, offset as u64, p, l, 0, 0])
         }
         Sys::IpcWrite {
             client,
@@ -237,53 +334,135 @@ fn invoke(call: Sys<'_>) -> i64 {
             src,
         } => {
             let (p, l) = ro(src);
-            (nr::IPC_WRITE, [client, offset as u64, p, l])
+            (nr::IPC_WRITE, [client, offset as u64, p, l, 0, 0])
         }
-        Sys::IrqBind(line) => (nr::IRQ_BIND, [line, 0, 0, 0]),
-        Sys::IrqAck(line) => (nr::IRQ_ACK, [line, 0, 0, 0]),
-        Sys::SvcRegister(id) => (nr::SVC_REGISTER, [id, 0, 0, 0]),
-        Sys::SvcLookup(id) => (nr::SVC_LOOKUP, [id, 0, 0, 0]),
-        Sys::SvcWait(id) => (nr::SVC_WAIT, [id, 0, 0, 0]),
+        Sys::IrqBind(line) => (nr::IRQ_BIND, [line, 0, 0, 0, 0, 0]),
+        Sys::IrqAck(line) => (nr::IRQ_ACK, [line, 0, 0, 0, 0, 0]),
+        Sys::SvcRegister(id) => (nr::SVC_REGISTER, [id, 0, 0, 0, 0, 0]),
+        Sys::SvcLookup(id) => (nr::SVC_LOOKUP, [id, 0, 0, 0, 0, 0]),
+        Sys::SvcWait(id) => (nr::SVC_WAIT, [id, 0, 0, 0, 0, 0]),
         Sys::DebugLog(msg) => {
             let (p, l) = ro(msg);
-            (nr::DEBUG_LOG, [p, l, 0, 0])
+            (nr::DEBUG_LOG, [p, l, 0, 0, 0, 0])
         }
         Sys::SerialWrite(bytes) => {
             let (p, l) = ro(bytes);
-            (nr::SERIAL_WRITE, [p, l, 0, 0])
+            (nr::SERIAL_WRITE, [p, l, 0, 0, 0, 0])
         }
-        Sys::TaskSelf => (nr::TASK_SELF, [0; 4]),
-        Sys::TaskExit => (nr::TASK_EXIT, [0; 4]),
-        Sys::TaskFork(tid) => (nr::TASK_FORK, [tid, 0, 0, 0]),
-        Sys::TaskKill(tid) => (nr::TASK_KILL, [tid, 0, 0, 0]),
-        Sys::TaskStop(tid) => (nr::TASK_STOP, [tid, 0, 0, 0]),
-        Sys::TaskCont(tid) => (nr::TASK_CONT, [tid, 0, 0, 0]),
-        Sys::TaskUpcall { tid, request } => (nr::TASK_UPCALL, [tid, request.as_ptr() as u64, 0, 0]),
+        Sys::TaskSelf => (nr::TASK_SELF, [0; 6]),
+        Sys::TaskExit => (nr::TASK_EXIT, [0; 6]),
+        Sys::TaskFork { tid, space } => (nr::TASK_FORK, [tid, space, 0, 0, 0, 0]),
+        Sys::TaskKill(tid) => (nr::TASK_KILL, [tid, 0, 0, 0, 0, 0]),
+        Sys::TaskStop(tid) => (nr::TASK_STOP, [tid, 0, 0, 0, 0, 0]),
+        Sys::TaskCont(tid) => (nr::TASK_CONT, [tid, 0, 0, 0, 0, 0]),
+        Sys::TaskUpcall { tid, request } => {
+            (nr::TASK_UPCALL, [tid, request.as_ptr() as u64, 0, 0, 0, 0])
+        }
         Sys::TaskInfo { tid, buf } => {
             let (p, l) = rw(buf);
-            (nr::TASK_INFO, [tid, p, l, 0])
+            (nr::TASK_INFO, [tid, p, l, 0, 0, 0])
         }
-        Sys::TaskExec { tid, block, flags } => {
-            let (p, l) = ro(block);
-            (nr::TASK_EXEC, [tid, p, l, flags])
+        Sys::TaskExec { tid, image, flags } => {
+            (nr::TASK_EXEC, [tid, image.as_ptr() as u64, flags, 0, 0, 0])
         }
-        Sys::TaskSpawn { block, flags } => {
-            let (p, l) = ro(block);
-            (nr::TASK_SPAWN, [p, l, flags, 0])
+        Sys::TaskSpawn { image, flags } => {
+            (nr::TASK_SPAWN, [image.as_ptr() as u64, flags, 0, 0, 0, 0])
         }
-        Sys::PowerOff => (nr::POWER_OFF, [0; 4]),
+        Sys::TaskSpace(tid) => (nr::TASK_SPACE, [tid, 0, 0, 0, 0, 0]),
+        Sys::PowerOff => (nr::POWER_OFF, [0; 6]),
         Sys::DeviceInfo { device, buf } => {
             let (p, l) = rw(buf);
-            (nr::DEVICE_INFO, [device, p, l, 0])
+            (nr::DEVICE_INFO, [device, p, l, 0, 0, 0])
         }
-        Sys::DeviceGrant(device) => (nr::DEVICE_GRANT, [device, 0, 0, 0]),
+        Sys::DeviceGrant(device) => (nr::DEVICE_GRANT, [device, 0, 0, 0, 0, 0]),
+        Sys::IpcArgs { client, out } => {
+            (nr::IPC_ARGS, [client, out.as_mut_ptr() as u64, 0, 0, 0, 0])
+        }
+        Sys::VmSpaceNew(root) => (nr::VM_SPACE_NEW, [root, 0, 0, 0, 0, 0]),
+        Sys::VmSpaceDestroy { space, out } => (
+            nr::VM_SPACE_DESTROY,
+            [space, out.as_mut_ptr() as u64, out.len() as u64, 0, 0, 0],
+        ),
+        Sys::VmMap {
+            space,
+            addr,
+            frames,
+            prot,
+            spares,
+        } => (
+            nr::VM_MAP,
+            [
+                space,
+                addr,
+                frames.as_ptr() as u64,
+                frames.len() as u64,
+                prot,
+                spares.as_mut_ptr() as u64,
+            ],
+        ),
+        Sys::VmUnmap { space, addr, out } => (
+            nr::VM_UNMAP,
+            [space, addr, out.len() as u64, out.as_mut_ptr() as u64, 0, 0],
+        ),
+        Sys::VmProtect {
+            space,
+            addr,
+            count,
+            prot,
+        } => (nr::VM_PROTECT, [space, addr, count, prot, 0, 0]),
+        Sys::VmWalk {
+            space,
+            addr,
+            end,
+            out,
+        } => (
+            nr::VM_WALK,
+            [
+                space,
+                addr,
+                end,
+                out.as_mut_ptr() as u64,
+                out.len() as u64,
+                0,
+            ],
+        ),
+        Sys::VmMapDevice {
+            space,
+            addr,
+            device,
+            spares,
+        } => (
+            nr::VM_MAP_DEVICE,
+            [space, addr, device, spares.as_mut_ptr() as u64, 0, 0],
+        ),
+        Sys::FrameWrite {
+            frame,
+            offset,
+            data,
+        } => {
+            let (p, l) = ro(data);
+            (nr::FRAME_WRITE, [frame, offset, p, l, 0, 0])
+        }
+        Sys::FrameCopy { dst, src } => (nr::FRAME_COPY, [dst, src, 0, 0, 0, 0]),
+        Sys::MemRanges(out) => (
+            nr::MEM_RANGES,
+            [out.as_mut_ptr() as u64, out.len() as u64, 0, 0, 0, 0],
+        ),
+        Sys::ModuleInfo { index, out } => (
+            nr::MODULE_INFO,
+            [index, out.as_mut_ptr() as u64, 0, 0, 0, 0],
+        ),
+        Sys::ModuleRead { index, offset, buf } => {
+            let (p, l) = rw(buf);
+            (nr::MODULE_READ, [index, offset, p, l, 0, 0])
+        }
     };
     // SAFETY: Every pointer in `args` was taken from a borrow in `call`,
     // which lives until this function returns, with its exact length; it is
     // a `&mut` borrow wherever the kernel or a server can write memory (see
     // `Sys`; for `Write` the kernel itself forbids the server to write). The
     // remaining calls take no pointers.
-    unsafe { syscall(n, args[0], args[1], args[2], args[3], 0, 0) }
+    unsafe { syscall(n, args[0], args[1], args[2], args[3], args[4], args[5]) }
 }
 
 fn check(r: i64) -> Result<u64> {
@@ -690,13 +869,35 @@ pub fn thread_exit() -> ! {
     unreachable!("thread_exit returned")
 }
 
-/// Maps `len` bytes of fresh, zeroed memory (`prot` takes [`crate::abi::mman`] flags) and
-/// returns its address; the kernel picks it.
+/// Maps `len` bytes of fresh, zeroed private memory (Linux `mmap` of anonymous memory: `prot`
+/// and `flags` take [`crate::abi::mman`] values; `MAP_ANONYMOUS` is added) and returns its
+/// address: where the memory server puts it, or `addr` with `MAP_FIXED`.
 ///
-/// The memory is not a Rust object: it stays mapped for the life of the process (there is no
-/// `munmap` yet), and what the caller does with it is up to the caller.
-pub fn mmap(len: u64, prot: u64) -> Result<u64> {
-    check(invoke(Sys::Mmap { len, prot }))
+/// The memory is not a Rust object: it stays mapped until [`munmap`], and what the caller does
+/// with it is up to the caller.
+pub fn mmap(addr: u64, len: u64, prot: u64, flags: u64) -> Result<u64> {
+    check(invoke(Sys::Mmap {
+        addr,
+        len,
+        prot,
+        flags: flags | MAP_ANONYMOUS,
+    }))
+}
+
+/// Unmaps the pages of `[addr, addr + len)` (Linux `munmap`).
+pub fn munmap(addr: u64, len: u64) -> Result<()> {
+    check(invoke(Sys::Munmap { addr, len })).map(drop)
+}
+
+/// Changes what the pages of `[addr, addr + len)` allow (Linux `mprotect`).
+pub fn mprotect(addr: u64, len: u64, prot: u64) -> Result<()> {
+    check(invoke(Sys::Mprotect { addr, len, prot })).map(drop)
+}
+
+/// Moves the program break to `addr` and returns the break: `addr`, or the old one if it cannot
+/// move (Linux `brk`; `brk(0)` returns it).
+pub fn brk(addr: u64) -> u64 {
+    invoke(Sys::Brk(addr)) as u64
 }
 
 // ---- IPC ----
@@ -763,6 +964,20 @@ pub fn ipc_write(client: u64, offset: usize, src: &[u8]) -> Result<usize> {
     .map(|n| n as usize)
 }
 
+/// The arguments of `client`'s pending call: see [`crate::abi::ipc_args`].
+pub fn ipc_args(client: u64) -> Result<[u64; ipc_args::WORDS]> {
+    let mut out = [0u8; ipc_args::WORDS * 8];
+    check(invoke(Sys::IpcArgs {
+        client,
+        out: &mut out,
+    }))?;
+    let mut words = [0u64; ipc_args::WORDS];
+    for (w, b) in words.iter_mut().zip(out.as_chunks::<8>().0) {
+        *w = u64::from_ne_bytes(*b);
+    }
+    Ok(words)
+}
+
 // ---- Drivers and services ----
 
 /// Routes hardware IRQ `line` to this (privileged) process.
@@ -814,10 +1029,11 @@ pub fn task_exit() -> ! {
     unreachable!("task_exit returned")
 }
 
-/// Creates a copy of the task of thread `tid`, which is blocked in a call to the caller,
-/// and returns the copy's id; the copy has one thread, a copy of `tid` (task manager only).
-pub fn task_fork(tid: u64) -> Result<u64> {
-    check(invoke(Sys::TaskFork(tid)))
+/// Creates a copy of the task of thread `tid`, which is blocked in a call to the caller, running
+/// in address space `space` (the memory server's copy of its memory), and returns the copy's
+/// id; the copy has one thread, a copy of `tid` (task manager only).
+pub fn task_fork(tid: u64, space: u64) -> Result<u64> {
+    check(invoke(Sys::TaskFork { tid, space }))
 }
 
 /// Ends task `tid` (task manager only).
@@ -848,17 +1064,30 @@ pub fn task_info(tid: u64) -> Result<TaskInfo> {
     Ok(TaskInfo::from_bytes(&buf))
 }
 
-/// Makes the task of thread `tid`, blocked in a call to the caller, run the program that
-/// argument block `block` names; its other threads end (task manager only; see
-/// [`crate::abi::exec`]).
-pub fn task_exec(tid: u64, block: &[u8], flags: u64) -> Result<()> {
-    check(invoke(Sys::TaskExec { tid, block, flags })).map(drop)
+/// Makes the task of thread `tid`, blocked in a call to the caller, run the program in `image`,
+/// which the memory server built; its other threads end (task manager only; see
+/// [`crate::abi::nr::TASK_EXEC`]).
+pub fn task_exec(tid: u64, image: &ProgramImage, flags: u64) -> Result<()> {
+    check(invoke(Sys::TaskExec {
+        tid,
+        image: &image.to_bytes(),
+        flags,
+    }))
+    .map(drop)
 }
 
-/// Starts the program that argument block `block` names in a new task, and
-/// returns its id (task manager only; see [`crate::abi::exec`]).
-pub fn task_spawn(block: &[u8], flags: u64) -> Result<u64> {
-    check(invoke(Sys::TaskSpawn { block, flags }))
+/// Starts the program in `image`, which the memory server built, in a new task, and returns its
+/// id (task manager and memory server only; see [`crate::abi::nr::TASK_SPAWN`]).
+pub fn task_spawn(image: &ProgramImage, flags: u64) -> Result<u64> {
+    check(invoke(Sys::TaskSpawn {
+        image: &image.to_bytes(),
+        flags,
+    }))
+}
+
+/// The address space of task `tid` (memory server only).
+pub fn task_space(tid: u64) -> Result<u64> {
+    check(invoke(Sys::TaskSpace(tid)))
 }
 
 /// Powers the machine off (privileged tasks only).
@@ -883,4 +1112,124 @@ pub fn device_info(device: u64) -> Result<DeviceInfo> {
 /// into register access.
 pub fn device_grant(device: u64) -> Result<u64> {
     check(invoke(Sys::DeviceGrant(device)))
+}
+
+// ---- Memory (the memory server's mechanisms: see `crate::abi::nr::VM_MAP` and the others) ----
+
+/// Makes free frame `root` the root of a new, empty address space (memory server only).
+pub fn vm_space_new(root: u64) -> Result<()> {
+    check(invoke(Sys::VmSpaceNew(root))).map(drop)
+}
+
+/// Takes address space `space` apart, which no task uses: writes the frames that became free to
+/// `out` and returns how many; the space is gone once its root is among them (memory server
+/// only).
+pub fn vm_space_destroy(space: u64, out: &mut [u64]) -> Result<usize> {
+    check(invoke(Sys::VmSpaceDestroy { space, out })).map(|n| n as usize)
+}
+
+/// Maps `frames` at the pages from `addr` on in `space`, with `prot` (`PROT_*`, and
+/// [`VM_ZERO`](crate::abi::mman::VM_ZERO)); the kernel takes page tables from `spares` (and zeroes
+/// the words it took). Returns how many pages it mapped (memory server only).
+pub fn vm_map(
+    space: u64,
+    addr: u64,
+    frames: &[u64],
+    prot: u64,
+    spares: &mut [u64; VM_SPARES],
+) -> Result<usize> {
+    check(invoke(Sys::VmMap {
+        space,
+        addr,
+        frames,
+        prot,
+        spares,
+    }))
+    .map(|n| n as usize)
+}
+
+/// Unmaps the `out.len()` pages from `addr` on in `space`, writes the frames that became free to
+/// `out` and returns how many (memory server only).
+pub fn vm_unmap(space: u64, addr: u64, out: &mut [u64]) -> Result<usize> {
+    check(invoke(Sys::VmUnmap { space, addr, out })).map(|n| n as usize)
+}
+
+/// Changes the protection of the mapped pages among the `count` from `addr` on in `space` to
+/// `prot`; returns how many it changed (memory server only).
+pub fn vm_protect(space: u64, addr: u64, count: u64, prot: u64) -> Result<u64> {
+    check(invoke(Sys::VmProtect {
+        space,
+        addr,
+        count,
+        prot,
+    }))
+}
+
+/// Writes the mapped pages of `[addr, end)` in `space` to `out` as `[address, mapping]` pairs,
+/// lowest first, and returns how many (memory server only; see
+/// [`crate::abi::nr::VM_WALK`]).
+pub fn vm_walk(space: u64, addr: u64, end: u64, out: &mut [[u64; 2]]) -> Result<usize> {
+    check(invoke(Sys::VmWalk {
+        space,
+        addr,
+        end,
+        out,
+    }))
+    .map(|n| n as usize)
+}
+
+/// Maps the registers of device `device`, granted to the task of `space`, at `addr`; returns
+/// how many pages (memory server only).
+pub fn vm_map_device(
+    space: u64,
+    addr: u64,
+    device: u64,
+    spares: &mut [u64; VM_SPARES],
+) -> Result<u64> {
+    check(invoke(Sys::VmMapDevice {
+        space,
+        addr,
+        device,
+        spares,
+    }))
+}
+
+/// Copies `data` into frame `frame` at `offset` (memory server only).
+pub fn frame_write(frame: u64, offset: u64, data: &[u8]) -> Result<()> {
+    check(invoke(Sys::FrameWrite {
+        frame,
+        offset,
+        data,
+    }))
+    .map(drop)
+}
+
+/// Copies the page of frame `src` into frame `dst` (memory server only).
+pub fn frame_copy(dst: u64, src: u64) -> Result<()> {
+    check(invoke(Sys::FrameCopy { dst, src })).map(drop)
+}
+
+/// Writes the ranges of free frames, `[start, end)`, to `out` and returns how many (memory
+/// server only).
+pub fn mem_ranges(out: &mut [[u64; 2]]) -> Result<usize> {
+    check(invoke(Sys::MemRanges(out))).map(|n| n as usize)
+}
+
+/// The size and name of boot module `index` (memory server only).
+pub fn module_info(index: u64) -> Result<(u64, [u8; PROC_NAME_LEN])> {
+    let mut out = [0u8; 8 + PROC_NAME_LEN];
+    check(invoke(Sys::ModuleInfo {
+        index,
+        out: &mut out,
+    }))?;
+    let (size, name) = out.split_at(8);
+    let mut n = [0u8; PROC_NAME_LEN];
+    n.copy_from_slice(name);
+    Ok((u64::from_ne_bytes(size.try_into().unwrap_or([0; 8])), n))
+}
+
+/// Copies boot module `index` from `offset` on into `buf`, and returns how many bytes it copied
+/// (memory server only).
+pub fn module_read(index: u64, offset: u64, buf: &mut [u8]) -> Result<usize> {
+    check(invoke(Sys::ModuleRead { index, offset, buf })).map(|n| n as usize)
 }

@@ -10,9 +10,10 @@ today in the [README](README.md).
   of the ABI, and ordinary programs run on it.
 - **A true microkernel.** The kernel provides mechanisms only; policy lives
   in user-space servers. POSIX processes, signals and `execve` already do
-  (the process server), and so do the terminal (the console server) and the
-  job control policy (the shell). Next to move out: the file system and the
-  file descriptors.
+  (the process server), and so do memory management (the memory server: the
+  frame allocator, every address space's layout, demand paging, loading
+  programs), the terminal (the console server) and the job control policy
+  (the shell). Next to move out: the file system and the file descriptors.
 - **User-space servers for the rest:**
   - a VFS, and file system servers behind it;
   - libc (a musl port) on the ABI;
@@ -22,12 +23,13 @@ today in the [README](README.md).
 
 ## Roadmap toward POSIX
 
-1. Higher-half kernel, kernel heap, copy-on-write `fork`.
+1. Higher-half kernel; copy-on-write `fork` (the memory server's policy, on the
+   mappings and write faults it already has).
 2. A futex (for `join` and a libc's locks), thread-local storage
-   (`CLONE_SETTLS`), `munmap` (with TLB shootdown between CPUs), and a signal
-   mask per thread.
+   (`CLONE_SETTLS`), and a signal mask per thread.
 3. More programs in `/bin`, moving commands out of the shell; a `PATH`.
-4. Capability-based IPC endpoints; shared memory / page grants.
+4. Capability-based IPC endpoints; shared memory / page grants (`MAP_SHARED`,
+   which the memory server does not support yet), and file-backed `mmap`.
 5. More user-space servers: a VFS, with the RAM file system moving out of the
    kernel into a file system server; then port musl libc.
 6. Move the fd table out of the kernel (libc/VFS), so that `read`/`write`
@@ -104,3 +106,9 @@ Known limitations (see the README) that are worth fixing on the way:
 - `execve`: close-on-exec, `#!` scripts.
 - The file system: `unlink`, `mkdir`, `lseek`, file permissions.
 - The shell: double quotes, `;` and pipes.
+- Memory: another frame allocator (a buddy allocator, for contiguous runs of frames) behind the
+  memory server's `FrameAllocator`; the boot modules' memory back to the memory server once they
+  are loaded; address space ids (so that switching address spaces need not forget every
+  translation, and shootdowns can be narrower); batching more than one page per `vm_map` of a
+  fault-around; the file system's fixed 8 MiB pool, when the file system moves to user space.
+- The memory server is trusted and cannot be restarted: the kernel panics if it ends.

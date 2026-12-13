@@ -14,6 +14,9 @@
 //! It is a *ticket* lock: CPUs get the lock in the order they asked for it. A CPU that releases
 //! and retakes a lock in a loop (a thread calling `sched_yield` over and over) would otherwise
 //! keep winning it, and another CPU's timer interrupt could wait for it indefinitely.
+//!
+//! A CPU that waits for a lock does what other CPUs ask of it meanwhile ([`crate::tlb::poll`]):
+//! the holder may be waiting for it, with interrupts disabled too.
 
 use crate::arch::percpu;
 use core::cell::UnsafeCell;
@@ -63,6 +66,7 @@ impl<T> Lock<T> {
         }
         let ticket = self.next.fetch_add(1, Ordering::Relaxed);
         while self.serving.load(Ordering::Acquire) != ticket {
+            crate::tlb::poll();
             spin_loop();
         }
         self.owner.store(me, Ordering::Relaxed);
