@@ -423,7 +423,7 @@ live in `abi/src/lib.rs`. There are no process calls: `fork`, `exit`, `wait4`, `
 | 0x1012 | `task_kill(tid)`                  | task manager; ends a task                               |
 | 0x1013 | `task_stop(tid)`                  | task manager; stops scheduling a task                   |
 | 0x1014 | `task_cont(tid)`                  | task manager; schedules a stopped task again            |
-| 0x1015 | `task_upcall(tid,&[u64;6])`       | task manager; enter a handler on the way to user mode   |
+| 0x1015 | `task_upcall(tid,&[u64;6])`       | task manager; enter a handler on the way to user mode; returns the thread that takes it |
 | 0x1016 | `task_info(tid,buf,len)`          | a `TaskInfo`: running, blocked or stopped; its name     |
 | 0x1017 | `power_off()`                     | privileged                                              |
 | 0x1018 | `task_exec(thread,blk,len,flags)` | task manager; the task of a thread blocked in a call to it runs a program from the file system (its other threads end) |
@@ -658,7 +658,10 @@ caught signals wait in the process server until the handler returns.
 A process asleep in `pause` or `wait4` (in the process server), or in
 `ipc_recv` or a console `read` (in the kernel), is woken by a caught signal,
 and the call fails with `-EINTR`, or is restarted after the handler with
-`SA_RESTART` (except `pause`, as POSIX requires). Console writes and other
+`SA_RESTART` (except `pause`, as POSIX requires). Only the thread that runs
+the handler is woken: `task_upcall` tells the process server which thread
+the kernel gave the upcall to, and a `pause` or `wait4` of another thread
+waits on. Console writes and other
 IPC calls always complete. `SA_RESETHAND` makes a handler one-shot.
 
 The pieces fit together like a Unix terminal session: init is a session

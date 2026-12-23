@@ -1512,7 +1512,8 @@ pub(crate) fn task_cont(tid: u64) -> i64 {
 /// `request` points at the caller's [`upcall::WORDS`] words (see
 /// [`haisuli_abi::upcall`]); with [`upcall::THREAD`], `tid` names the thread. The handler is
 /// entered when the thread next returns to user mode; its interruptible wait ends with `-EINTR`
-/// now.
+/// now. Returns the id of the thread that takes the upcall: the task manager needs it when the
+/// kernel picked the thread, to know which thread the handler is waiting for.
 pub(crate) fn task_upcall(tid: u64, request: u64) -> i64 {
     let mut bytes = [0u8; upcall::WORDS * 8];
     if !vmm::copy_from_user(current_space(), request, &mut bytes) {
@@ -1551,7 +1552,7 @@ pub(crate) fn task_upcall(tid: u64, request: u64) -> i64 {
     if cpu != NO_CPU {
         t.kick(cpu); // It enters the handler when it next returns to user mode: soon.
     }
-    0
+    th as i64 + 1 // Its thread id (see `gettid`).
 }
 
 /// The thread of the task in `slot` that an upcall goes to: one in an interruptible wait, else
