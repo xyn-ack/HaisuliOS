@@ -1,17 +1,22 @@
 // SPDX-License-Identifier: MIT
 
-//! ELF loader.
+//! ELF loader, for the memory server.
 //!
-//! Loads static ELF64 executables (`ET_EXEC`) for this CPU ([`ELF_MACHINE`]) into a user address
-//! space.
+//! The memory server loads every program (it is the memory server's business where a program
+//! goes, and which frames it gets), but one: itself. The kernel starts it, from the first boot
+//! module, with this loader: a static ELF64 executable (`ET_EXEC`) for this CPU
+//! ([`ELF_MACHINE`]).
 //!
-//! Every `PT_LOAD` segment is copied into freshly allocated pages of the target address space with
+//! Every `PT_LOAD` segment is copied into pages of the memory server's address space with
 //! matching permissions: writable only if `PF_W`, no-execute unless `PF_X`. Segments that are both
 //! writable and executable are refused (W^X), as are segments outside the program-image region
-//! `[USER_BASE, MMAP_BASE)` and segments sharing a page with another segment.
+//! `[USER_BASE, IMAGE_END)` and segments sharing a page with another segment.
 
 use crate::arch::{Prot, ELF_MACHINE};
 use crate::vmm::{self, AddressSpace};
+
+/// The end of the region where the memory server's image may lie (it starts at `USER_BASE`).
+const IMAGE_END: u64 = 0x0000_0100_0000_0000;
 
 /// The file starts with these four bytes (`e_ident[EI_MAG0..4]`).
 const MAGIC: &[u8; 4] = b"\x7fELF";
@@ -119,10 +124,8 @@ impl Segment {
     }
 }
 
-/// Loads `image` into the (empty) user half of `space` and returns its entry point.
-///
-/// On error the address space may be partially populated; the caller
-/// destroys it.
+/// Loads `image` into the (empty) user half of `space`, with frames of the kernel's own taking at
+/// boot, and returns its entry point.
 pub(crate) fn load(space: AddressSpace, image: &[u8]) -> Result<u64, &'static str> {
     const BAD: &str = "malformed ELF header";
     let byte = |field: Header| image.get(field as usize).copied();
@@ -159,7 +162,7 @@ pub(crate) fn load(space: AddressSpace, image: &[u8]) -> Result<u64, &'static st
         let in_image = s.vaddr >= vmm::USER_BASE
             && s.vaddr
                 .checked_add(s.memsz)
-                .is_some_and(|end| end <= vmm::MMAP_BASE);
+                .is_some_and(|end| end <= IMAGE_END);
         if !in_image || s.filesz > s.memsz {
             return Err("segment outside the program image region");
         }
@@ -176,7 +179,7 @@ pub(crate) fn load(space: AddressSpace, image: &[u8]) -> Result<u64, &'static st
         if prot.exec && (s.vaddr..s.vaddr + s.memsz).contains(&entry) {
             entry_ok = true;
         }
-        vmm::map_init(space, s.vaddr, s.memsz, data, prot)
+        vmm::boot_map(space, s.vaddr, s.memsz, data, prot)
             .map_err(|_| "out of memory, or segments share a page")?;
         loaded += 1;
     }

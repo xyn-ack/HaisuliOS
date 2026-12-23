@@ -11,7 +11,9 @@
 //! number in `x8`, the arguments in `x0` to `x5` and the result in `x0`. A negative result is an
 //! error number. File, memory and thread calls use the architecture's Linux numbers (see [`nr`]);
 //! HaisuliOS-native calls start at 0x1000, the same on every architecture. POSIX processes are not
-//! system calls: they are the process server's protocol, [`proc`].
+//! system calls: they are the process server's protocol, [`proc`]. The memory calls (`mmap`,
+//! `munmap`, `mprotect`, `brk`) are system calls, but the kernel forwards them to the memory
+//! server, which decides everything about memory (see [`mm`]).
 //!
 //! A *task* is an address space with one or more *threads*. Both have ids from the same range: a
 //! task's id is the id of the thread it started with (its *leader*), and stays its id after that
@@ -67,8 +69,23 @@ pub mod nr {
     pub const OPENAT: u64 = per_arch!("x86_64" => 257, "aarch64" => 56);
     /// `(fd)`: closes a file descriptor.
     pub const CLOSE: u64 = per_arch!("x86_64" => 3, "aarch64" => 57);
-    /// `(addr, len, prot, flags, fd, offset)`: maps anonymous memory; the kernel picks the address.
+    /// `(addr, len, prot, flags, fd, offset)`: maps memory (Linux `mmap`), and returns its
+    /// address.
+    ///
+    /// The kernel forwards this call, and [`MUNMAP`], [`MPROTECT`] and [`BRK`], to the memory
+    /// server, which answers it (see [`mm`](super::mm)): only private anonymous memory
+    /// ([`MAP_PRIVATE`](super::mman::MAP_PRIVATE) | [`MAP_ANONYMOUS`](super::mman::MAP_ANONYMOUS),
+    /// `fd` -1), optionally at a fixed address ([`MAP_FIXED`](super::mman::MAP_FIXED)); never
+    /// writable and executable at once (`-EACCES`).
     pub const MMAP: u64 = per_arch!("x86_64" => 9, "aarch64" => 222);
+    /// `(addr, len, prot)`: changes what the pages of `[addr, addr + len)` allow (Linux
+    /// `mprotect`); `-ENOMEM` if part of the range is not mapped.
+    pub const MPROTECT: u64 = per_arch!("x86_64" => 10, "aarch64" => 226);
+    /// `(addr, len)`: unmaps the pages of `[addr, addr + len)` (Linux `munmap`).
+    pub const MUNMAP: u64 = per_arch!("x86_64" => 11, "aarch64" => 215);
+    /// `(addr)`: moves the program break to `addr`, and returns the break (Linux `brk`: the old
+    /// one if it cannot move; `brk(0)` returns it).
+    pub const BRK: u64 = per_arch!("x86_64" => 12, "aarch64" => 214);
     /// `()`: lets the other ready threads run.
     pub const SCHED_YIELD: u64 = per_arch!("x86_64" => 24, "aarch64" => 124);
     /// `(fd)`: duplicates `fd` onto the lowest free descriptor.
@@ -178,12 +195,13 @@ pub mod nr {
     /// The task manager is told with [`KMSG_TASK_EXIT`](super::KMSG_TASK_EXIT). Programs end
     /// through the process server instead (its `OP_EXIT`); this is for when there is none.
     pub const TASK_EXIT: u64 = 0x1010;
-    /// `(thread)`: creates a copy of the task of `thread`, which must be blocked in a call to
-    /// the caller.
+    /// `(thread, space)`: creates a copy of the task of `thread`, which must be blocked in a call
+    /// to the caller, running in address space `space`.
     ///
-    /// The copy gets a copy of the address space and the file descriptors, but no privileges,
-    /// and one thread: a copy of `thread`, whose pending call returns 0. Returns the new task's
-    /// id. Task manager only.
+    /// The memory server makes `space`, a copy of the task's memory
+    /// ([`mm::OP_FORK`](super::mm::OP_FORK)); no task may use it yet. The copy gets the file
+    /// descriptors, but no privileges, and one thread: a copy of `thread`, whose pending call
+    /// returns 0. Returns the new task's id. Task manager only.
     pub const TASK_FORK: u64 = 0x1011;
     /// `(tid)`: ends task `tid` at once, every thread of it, wherever they run. Task manager
     /// only.
@@ -200,19 +218,24 @@ pub mod nr {
     pub const TASK_UPCALL: u64 = 0x1015;
     /// `(tid, buf, len)`: fills `buf` with a [`TaskInfo`](super::TaskInfo) about task `tid`.
     pub const TASK_INFO: u64 = 0x1016;
-    /// `(thread, block, len, flags)`: makes the task of `thread` run a program from the file
-    /// system.
+    /// `(thread, image, flags)`: makes the task of `thread` run the program in
+    /// [`ProgramImage`](super::ProgramImage) `image` (serialised, [`IMAGE_LEN`](super::IMAGE_LEN)
+    /// bytes).
     ///
-    /// `block[..len]` is an [argument block](super::exec) naming the program and its arguments.
+    /// The memory server builds the image ([`mm::OP_LOAD`](super::mm::OP_LOAD)): an address
+    /// space that no task uses yet, with the entry point and the stack pointer to start with.
     /// `thread` must be blocked in a call to the caller, which it leaves for the new program's
-    /// entry point; the task's other threads end. The task keeps its id and its file
-    /// descriptors; everything else starts afresh (see [`exec`](super::exec)). Task manager
-    /// only.
+    /// entry point; the task's other threads end, and its old address space goes back to the
+    /// memory server ([`KMSG_SPACE_FREE`](super::KMSG_SPACE_FREE)). The task keeps its id and
+    /// its file descriptors; everything else starts afresh (see [`exec`](super::exec)). `flags`
+    /// takes [`exec::PRIVILEGED`](super::exec::PRIVILEGED). Task manager only.
     pub const TASK_EXEC: u64 = 0x1018;
-    /// `(block, len, flags)`: starts a program from the file system as a new task.
+    /// `(image, flags)`: starts the program in [`ProgramImage`](super::ProgramImage) `image` as
+    /// a new task.
     ///
     /// As [`TASK_EXEC`], but in a new task, whose standard input, output and error are the
-    /// terminal. Returns the new task's id. Task manager only.
+    /// terminal. Returns the new task's id. Task manager and memory server only (the memory
+    /// server starts the boot modules).
     pub const TASK_SPAWN: u64 = 0x1019;
     /// `()`: powers the machine off. Privileged tasks only.
     pub const POWER_OFF: u64 = 0x1017;
@@ -234,8 +257,76 @@ pub mod nr {
     /// on, and gets the first one back; for memory-mapped registers, they are mapped into the
     /// caller's address space (uncached), and it gets their address. The grant lasts until the
     /// program ends (or `execve`s). Fails with `-EPERM` for an unprivileged caller, and with
-    /// `-ENODEV` if the machine has no such device.
+    /// `-ENODEV` if the machine has no such device. The memory server picks where memory-mapped
+    /// registers go ([`mm::OP_MAP_DEVICE`](super::mm::OP_MAP_DEVICE)).
     pub const DEVICE_GRANT: u64 = 0x101C;
+    /// `(client, out)`: writes the [`ipc_args`](super::ipc_args) of thread `client`'s pending
+    /// call, which the caller has received, to `out` ([`WORDS`](super::ipc_args::WORDS) words).
+    pub const IPC_ARGS: u64 = 0x101D;
+
+    // The memory server's mechanisms. Only the memory server may make these calls (`-EPERM`
+    // for anyone else). An address space is named by its root page table's frame; frames are
+    // physical addresses of pages that the kernel handed to the memory server at boot.
+
+    /// `(root)`: makes the free frame `root` the root of a new, empty address space, named
+    /// `root` from then on.
+    pub const VM_SPACE_NEW: u64 = 0x1020;
+    /// `(space, out, cap)`: takes address space `space` apart, which no task may use: unmaps
+    /// its pages and frees its page tables, writes the frames that became free to `out` (at
+    /// most `cap` of them) and returns how many.
+    ///
+    /// Pages still mapped elsewhere are not listed. The root comes last: the space is gone once
+    /// it is listed; until then, call again for the rest.
+    pub const VM_SPACE_DESTROY: u64 = 0x1021;
+    /// `(space, addr, frames, count, prot, spares)`: maps the `count` frames at `frames` at the
+    /// pages from `addr` on (page aligned), with `prot` ([`mman`](super::mman) `PROT_*`, plus
+    /// [`VM_ZERO`](super::mman::VM_ZERO)); returns how many it mapped.
+    ///
+    /// A frame must be free or mapped already (it is then shared); with `VM_ZERO`, free, and
+    /// it is zeroed first. Pages that are mapped already fail with `-EEXIST`, and writable and
+    /// executable ones with `-EACCES`. `spares` points at [`VM_SPARES`](super::mman::VM_SPARES)
+    /// words, free frames (or 0) that the kernel may take for page tables: it zeroes the words
+    /// it took. Without a spare when it needs one, it stops: the result is less than `count`,
+    /// or `-ENOMEM` if it mapped nothing.
+    pub const VM_MAP: u64 = 0x1022;
+    /// `(space, addr, count, out)`: unmaps the `count` pages from `addr` on (those that are
+    /// mapped), writes the frames that became free to `out` (at most `count`), and returns how
+    /// many. Device registers are unmapped, never listed. Every CPU has forgotten the pages
+    /// when it returns.
+    pub const VM_UNMAP: u64 = 0x1023;
+    /// `(space, addr, count, prot)`: changes the protection of the mapped pages among the
+    /// `count` from `addr` on to `prot` ([`mman`](super::mman) `PROT_*`); returns how many it
+    /// changed. Writable and executable at once fails with `-EACCES`. Every CPU has forgotten
+    /// the old protection when it returns.
+    pub const VM_PROTECT: u64 = 0x1024;
+    /// `(space, addr, end, out, cap)`: finds the mapped pages of `[addr, end)`, and writes up
+    /// to `cap` pairs `[address, mapping]` to `out` (lowest first), where `mapping` is the
+    /// frame with the [`VM_WRITE`](super::mman::VM_WRITE), [`VM_EXEC`](super::mman::VM_EXEC),
+    /// [`VM_USER`](super::mman::VM_USER) and [`VM_DEVICE`](super::mman::VM_DEVICE) bits;
+    /// returns how many pairs.
+    pub const VM_WALK: u64 = 0x1025;
+    /// `(space, addr, device, spares)`: maps the registers of device `device` (one of the ids
+    /// in [`device`](super::device)) at `addr` in `space`, whose task must have been granted
+    /// it ([`DEVICE_GRANT`]); `spares` as for [`VM_MAP`]. Returns how many pages it mapped.
+    pub const VM_MAP_DEVICE: u64 = 0x1026;
+    /// `(frame, offset, buf, len)`: copies `buf[..len]` into frame `frame` at `offset` (within
+    /// the page). The frame must be free or mapped.
+    pub const FRAME_WRITE: u64 = 0x1027;
+    /// `(dst, src)`: copies the page of frame `src` into frame `dst` (both free or mapped).
+    pub const FRAME_COPY: u64 = 0x1028;
+    /// `(out, cap)`: writes the ranges of free frames, `[start, end)` pairs of physical
+    /// addresses, to `out` (at most `cap` ranges), and returns how many. At boot, that is the
+    /// memory the kernel handed to the memory server.
+    pub const MEM_RANGES: u64 = 0x1029;
+    /// `(index, out)`: writes the size and name of boot module `index` (from 0, in the order
+    /// the boot loader lists them) to `out`: a `u64` and [`PROC_NAME_LEN`](super::PROC_NAME_LEN)
+    /// NUL-padded bytes. `-ENOENT` past the last one.
+    pub const MODULE_INFO: u64 = 0x102A;
+    /// `(index, offset, buf, len)`: copies boot module `index` from `offset` on into
+    /// `buf[..len]`, and returns how many bytes it copied (0 at the end).
+    pub const MODULE_READ: u64 = 0x102B;
+    /// `(tid)`: the address space of task `tid`.
+    pub const TASK_SPACE: u64 = 0x102C;
 }
 
 /// The flags of [`nr::CLONE`] (Linux values).
@@ -356,14 +447,44 @@ pub mod time {
     pub const NSEC_PER_SEC: u64 = 1_000_000_000;
 }
 
-/// Memory mapping: `MMAP` protection bits (Linux values).
+/// Memory mapping: `MMAP` protection bits and flags (Linux values), and what the memory
+/// server's calls add to them.
 pub mod mman {
-    /// Pages may be read (always true for a mapping).
+    /// Pages may not be accessed at all.
+    pub const PROT_NONE: u64 = 0;
+    /// Pages may be read.
     pub const PROT_READ: u64 = 1;
     /// Pages may be written.
     pub const PROT_WRITE: u64 = 2;
     /// Pages may be executed.
     pub const PROT_EXEC: u64 = 4;
+    /// Changes are shared with other mappings of the same memory (not supported: `-EINVAL`).
+    pub const MAP_SHARED: u64 = 0x01;
+    /// Changes are private to the mapping (and copied by `fork`).
+    pub const MAP_PRIVATE: u64 = 0x02;
+    /// Map at exactly `addr`, replacing what is mapped there.
+    pub const MAP_FIXED: u64 = 0x10;
+    /// Memory that no file backs, zeroed.
+    pub const MAP_ANONYMOUS: u64 = 0x20;
+
+    /// [`VM_MAP`](super::nr::VM_MAP): zero the frames before mapping them.
+    pub const VM_ZERO: u64 = 0x1000;
+    /// Words of the spare frames for page tables that [`VM_MAP`](super::nr::VM_MAP) takes.
+    pub const VM_SPARES: usize = 4;
+    /// The most pages one [`VM_MAP`](super::nr::VM_MAP), [`VM_UNMAP`](super::nr::VM_UNMAP) or
+    /// [`VM_PROTECT`](super::nr::VM_PROTECT) handles (more is `-EINVAL`): the kernel works
+    /// through them with interrupts disabled.
+    pub const VM_BATCH: usize = 512;
+    /// [`VM_WALK`](super::nr::VM_WALK): the page is writable.
+    pub const VM_WRITE: u64 = 1 << 0;
+    /// [`VM_WALK`](super::nr::VM_WALK): the page is executable.
+    pub const VM_EXEC: u64 = 1 << 1;
+    /// [`VM_WALK`](super::nr::VM_WALK): user mode may access the page (not `PROT_NONE`).
+    pub const VM_USER: u64 = 1 << 2;
+    /// [`VM_WALK`](super::nr::VM_WALK): the page holds device registers, not memory.
+    pub const VM_DEVICE: u64 = 1 << 3;
+    /// [`VM_WALK`](super::nr::VM_WALK): the bits of a mapping that are not the frame.
+    pub const VM_FLAGS: u64 = 0xFFF;
 }
 
 /// File access: `OPENAT` flags, `FCNTL` commands and directory entries (Linux values).
@@ -431,16 +552,92 @@ pub const KMSG_TASK_EXIT: u64 = 2;
 /// it; it is gone. As for [`KMSG_TASK_EXIT`], the id is not reused before this is received.
 pub const KMSG_TASK_FAULT: u64 = 3;
 
+/// Kernel notification to the memory server: `[PID_KERNEL, KMSG_SPACE_FREE, space]`.
+///
+/// No task and no CPU uses address space `space` any more (its task ended, or ran another
+/// program): the memory server may take it apart ([`nr::VM_SPACE_DESTROY`]).
+pub const KMSG_SPACE_FREE: u64 = 4;
+
+/// The lowest address of user space, the same on every architecture (on x86_64, the addresses
+/// below are the kernel's).
+pub const USER_BASE: u64 = 0x0000_0080_0000_0000;
+
 /// The first address above user space.
 ///
 /// Code and stacks of user tasks, and so upcall handlers, must be below it.
 pub const USER_LIMIT: u64 = 0x0000_8000_0000_0000;
 
-/// The top of every task's stack, above which its arguments lie when a program starts.
+/// The top of the stack of the program that the kernel itself starts (the memory server), and
+/// where the memory server puts every program's stack: above it lie the arguments when a
+/// program starts.
 pub const USER_STACK_TOP: u64 = 0x0000_7FFF_FFFF_F000;
 
-/// Programs: the arguments of [`nr::TASK_EXEC`], [`nr::TASK_SPAWN`] and the process server's
-/// [`proc::OP_EXEC`].
+/// What a program starts as: an address space that the memory server built, and the registers
+/// to enter it with; what [`nr::TASK_SPAWN`] and [`nr::TASK_EXEC`] take, and the memory
+/// server's [`mm::OP_LOAD`] makes.
+///
+/// It is serialised as [`IMAGE_LEN`] bytes, so that neither side needs unsafe code to move it
+/// across the system call boundary.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProgramImage {
+    /// The address space (its root page table's frame).
+    pub space: u64,
+    /// The entry point.
+    pub entry: u64,
+    /// The initial stack pointer (see [`exec`]).
+    pub sp: u64,
+    /// The program name, NUL-padded.
+    pub name: [u8; PROC_NAME_LEN],
+}
+
+/// Serialised size of a [`ProgramImage`].
+pub const IMAGE_LEN: usize = 3 * 8 + PROC_NAME_LEN;
+
+impl ProgramImage {
+    /// Serialises the image.
+    pub fn to_bytes(&self) -> [u8; IMAGE_LEN] {
+        let mut b = [0u8; IMAGE_LEN];
+        for (i, v) in [self.space, self.entry, self.sp].iter().enumerate() {
+            b[i * 8..i * 8 + 8].copy_from_slice(&v.to_ne_bytes());
+        }
+        b[24..].copy_from_slice(&self.name);
+        b
+    }
+
+    /// Parses an image written by [`to_bytes`](Self::to_bytes).
+    pub fn from_bytes(b: &[u8; IMAGE_LEN]) -> ProgramImage {
+        let word = |i: usize| {
+            let mut w = [0u8; 8];
+            w.copy_from_slice(&b[i * 8..i * 8 + 8]);
+            u64::from_ne_bytes(w)
+        };
+        let mut name = [0u8; PROC_NAME_LEN];
+        name.copy_from_slice(&b[24..]);
+        ProgramImage {
+            space: word(0),
+            entry: word(1),
+            sp: word(2),
+            name,
+        }
+    }
+}
+
+/// The arguments of a pending call, which [`nr::IPC_ARGS`] reports: `[flags, space, a0, a1, a2,
+/// a3, a4, a5]`.
+///
+/// A call that a thread makes with [`nr::IPC_CALL`] has none (all 0). The calls that the kernel
+/// makes on a thread's behalf (a forwarded system call, a page fault) have
+/// [`FORWARDED`](ipc_args::FORWARDED) set, and carry their arguments. For the memory server,
+/// `space` is the address space of the caller's task.
+pub mod ipc_args {
+    /// Words that [`IPC_ARGS`](super::nr::IPC_ARGS) writes.
+    pub const WORDS: usize = 8;
+    /// The kernel made the call on the thread's behalf.
+    pub const FORWARDED: u64 = 1;
+}
+
+/// Programs: the arguments of the process server's [`proc::OP_EXEC`] and the memory server's
+/// [`mm::OP_LOAD`].
 ///
 /// An *argument block* is `[argc: u64, envc: u64]` followed by NUL-terminated strings: the path
 /// of the program, then `argc` arguments, then `envc` environment strings.
@@ -1107,6 +1304,13 @@ pub mod svc {
     /// may use the task control calls (`TASK_FORK`, `TASK_KILL`, ...), and the one it tells when
     /// a task ends by itself.
     pub const PROC: u64 = 2;
+    /// The memory server, which manages memory (see [`mm`](super::mm)).
+    ///
+    /// The kernel registers the task it starts first, from the first boot module, under this
+    /// id, for good: it hands that task the machine's free memory, and makes it its *memory
+    /// manager*, the only task that may use the memory calls (`VM_MAP`, ...), and the one it
+    /// forwards page faults and the memory system calls to.
+    pub const MM: u64 = 3;
     /// Number of service slots (ids are `1..MAX`).
     pub const MAX: u64 = 8;
 }
@@ -1204,4 +1408,70 @@ pub mod proc {
     /// group, session, file descriptors, signal mask and ignored signals; caught signals go back
     /// to their default action. The program never runs privileged.
     pub const OP_EXEC: u64 = 17;
+}
+
+/// Memory server protocol (`IPC_CALL` operations to the [`svc::MM`] service).
+///
+/// The memory server decides everything about memory: it owns the machine's free memory (the
+/// frame allocator is its own), lays out every address space, loads programs, and handles page
+/// faults and the memory system calls. The kernel only does what needs the hardware, on the
+/// server's behalf (the `VM_*` and `FRAME_*` calls of [`nr`]).
+///
+/// Two kinds of requests come to it:
+///
+/// - Calls that the kernel makes on a thread's behalf, marked
+///   [`FORWARDED`](ipc_args::FORWARDED): a page fault ([`OP_FAULT`](mm::OP_FAULT)), the
+///   memory system calls ([`OP_MMAP`](mm::OP_MMAP), ...) and the mapping of a granted device's
+///   registers. Their arguments are the call's [`ipc_args`], with the address space of the
+///   caller's task; the reply is the system call's result. A fault is resolved (0: the thread
+///   makes the access again) or not (negative: the kernel ends the task, which the process
+///   server reports as `SIGSEGV`).
+/// - Requests of the process server (the task manager), with a call buffer of `u64` words:
+///   building a program's address space ([`OP_LOAD`](mm::OP_LOAD)), copying one for `fork`
+///   ([`OP_FORK`](mm::OP_FORK)), and dropping one that no task took ([`OP_DROP`](mm::OP_DROP)).
+///   The reply is 0 or a negative errno.
+pub mod mm {
+    use super::IMAGE_LEN;
+
+    /// A page fault at address `a0`; `a1` has the [`FAULT_WRITE`] and [`FAULT_EXEC`] bits.
+    pub const OP_FAULT: u64 = 1;
+    /// `mmap(addr, len, prot, flags, fd, offset)`.
+    pub const OP_MMAP: u64 = 2;
+    /// `munmap(addr, len)`.
+    pub const OP_MUNMAP: u64 = 3;
+    /// `mprotect(addr, len, prot)`.
+    pub const OP_MPROTECT: u64 = 4;
+    /// `brk(addr)`.
+    pub const OP_BRK: u64 = 5;
+    /// The registers of device `a0` (granted to the caller with `DEVICE_GRANT`) are
+    /// memory-mapped, `a2` bytes at `a1`: map them into the caller's address space, and reply
+    /// with their address.
+    pub const OP_MAP_DEVICE: u64 = 6;
+    /// `[image (out), flags, argument block...]`: builds the address space of the program that
+    /// the [argument block](super::exec) names, with its arguments on its stack.
+    ///
+    /// The [`ProgramImage`](super::ProgramImage) (at [`LOAD_IMAGE`], [`IMAGE_LEN`] bytes) is
+    /// for [`TASK_SPAWN`](super::nr::TASK_SPAWN) or [`TASK_EXEC`](super::nr::TASK_EXEC); `flags`
+    /// (at [`LOAD_FLAGS`]) takes [`exec::PRIVILEGED`](super::exec::PRIVILEGED), for a system
+    /// server; the block starts at [`LOAD_BLOCK`]. Fails as `execve` does: `ENOENT`, `EACCES`
+    /// for a directory, `ENOEXEC`, `E2BIG`, `ENOMEM`.
+    pub const OP_LOAD: u64 = 16;
+    /// `[task, space (out)]`: copies the memory of task `task` into a new address space, for
+    /// [`TASK_FORK`](super::nr::TASK_FORK).
+    pub const OP_FORK: u64 = 17;
+    /// `[space]`: takes apart an address space that [`OP_LOAD`] or [`OP_FORK`] made and no task
+    /// took.
+    pub const OP_DROP: u64 = 18;
+
+    /// [`OP_FAULT`]: the access was a write.
+    pub const FAULT_WRITE: u64 = 1;
+    /// [`OP_FAULT`]: the access was an instruction fetch.
+    pub const FAULT_EXEC: u64 = 2;
+
+    /// [`OP_LOAD`]: where the image is in the call buffer.
+    pub const LOAD_IMAGE: usize = 0;
+    /// [`OP_LOAD`]: where the flags word is in the call buffer.
+    pub const LOAD_FLAGS: usize = IMAGE_LEN;
+    /// [`OP_LOAD`]: where the argument block starts in the call buffer.
+    pub const LOAD_BLOCK: usize = IMAGE_LEN + 8;
 }

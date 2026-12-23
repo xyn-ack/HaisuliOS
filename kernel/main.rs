@@ -5,11 +5,13 @@
 //! A bare-bones microkernel (for x86_64 and arm64) that provides mechanisms and leaves policy to
 //! user space.
 //!
-//! The kernel provides physical and virtual memory, tasks with private address spaces and any
-//! number of threads, a preemptive scheduler for every CPU of the machine, message-passing IPC
-//! and a small Linux-flavoured system call ABI. Policy and drivers
-//! live in user-space servers that the boot loader hands over as boot modules (see `user/`):
-//! POSIX processes, for one, are implemented by the process server on top of the kernel's tasks.
+//! The kernel provides tasks with private address spaces and any number of threads, a preemptive
+//! scheduler for every CPU of the machine, message-passing IPC and a small Linux-flavoured system
+//! call ABI. Policy and drivers live in user-space servers that the boot loader hands over as
+//! boot modules (see `user/`): POSIX processes are implemented by the process server on top of
+//! the kernel's tasks, and memory is managed by the memory server, which the kernel starts first
+//! and hands the machine's memory to. The kernel keeps the mechanisms: page tables, and the
+//! record of every frame that keeps memory isolated.
 //!
 //! Unsafe code is confined to the hardware layer, [`arch`] (the CPU architecture) and
 //! [`platform`] (the machine around it), and to [`sync`] (the kernel's lock); the compiler
@@ -31,12 +33,14 @@ mod sync;
 mod clock;
 mod device;
 mod elf;
+mod frames;
 mod fs;
 mod irq;
-mod pmm;
+mod memory;
 mod program;
 mod syscall;
 mod task;
+mod tlb;
 mod upcall;
 mod vmm;
 
@@ -55,11 +59,12 @@ pub fn kmain() -> ! {
         panic!("the boot loader gave no memory map");
     }
     Cpu::init_cpu(true, Board::wait_us);
-    pmm::init();
+    frames::init();
     irq::init();
     irq::init_cpu();
     task::cpu_online();
-    task::spawn_boot_modules();
+    task::start_memory_server();
+    frames::hand_over();
     start_cpus();
     println!("[kernel] entering user space");
     task::start()

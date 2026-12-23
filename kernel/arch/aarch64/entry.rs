@@ -378,13 +378,39 @@ trap_return:
     unexpected = sym unexpected,
 );
 
+/// The fault status codes (ESR_EL1's DFSC/IFSC, bits 0..6) that the memory server resolves:
+/// translation faults (a page with no memory yet), access flag and permission faults, at any
+/// level.
+fn is_memory_fault(esr: u64) -> bool {
+    matches!(esr & 0b11_1111, 0b00_0100..=0b00_1111)
+}
+
+/// ESR_EL1's WnR bit for a data abort: the access was a write.
+const WRITE_NOT_READ: u64 = 1 << 6;
+
 /// A synchronous exception from user mode: a system call, or a fault.
+///
+/// A page fault is the memory server's to resolve: the thread waits for it, and then makes the
+/// access again. Any other fault, or one it does not resolve, ends the task.
 extern "C" fn el0_sync(f: &mut TrapFrame) {
     let (esr, far) = cpu::fault_syndrome();
     let class = esr >> 26;
     if class == ec::SVC64 {
         crate::syscall::syscall_dispatch(f);
         return;
+    }
+    if matches!(class, ec::DATA_ABORT_EL0 | ec::INSTRUCTION_ABORT_EL0) && is_memory_fault(esr) {
+        let access = if class == ec::INSTRUCTION_ABORT_EL0 {
+            haisuli_abi::mm::FAULT_EXEC
+        } else if esr & WRITE_NOT_READ != 0 {
+            haisuli_abi::mm::FAULT_WRITE
+        } else {
+            0
+        };
+        if task::page_fault(far, access) {
+            task::fault_return(f);
+            return;
+        }
     }
     // One message, so that nothing cuts into it.
     let mut log = crate::serial::lock();

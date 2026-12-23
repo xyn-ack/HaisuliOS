@@ -11,6 +11,7 @@ make check TEST_ARGS="echo"         # only tests whose id contains "echo"
 make check TEST_ARGS="-v -j 1"      # one at a time, print every transcript
 make check TEST_EXPLICIT="process-server"  # only the explicit tests named process-server
 make check TEST_EXPLICIT="smp"      # only the SMP and thread tests (see below)
+make check TEST_EXPLICIT="mm"       # only the memory server tests (see below)
 make check TEST_ARGS="--cpus 4"     # every machine gets 4 CPUs, unless its test asks otherwise
 make check ARCH=aarch64             # the same tests on arm64 (QEMU's virt machine)
 python3 test/run_tests.py --list    # list the test ids
@@ -58,6 +59,12 @@ where `N` is the machine's number of CPUs, runs one case (`spin`, `threads`, `pa
 `thread-loop N`, `syscalls N`, `exit N`, `kill N`, `fault N`, `exec N`, `fork`, `signals`). It
 starts threads with the runtime's `thread::spawn`, on the kernel's `clone`.
 
+`/bin/mm_test` does the same for the memory server (`test_mm.py`): `mm_test CASE [N]` runs one
+case (`lazy`, `zero`, `munmap`, `reuse`, `mprotect`, `wx`, `fixed`, `stack`, `stack-overflow`,
+`brk`, `fork`, `fork-loop N`, `syscall-buffers`, `oom`, `exec`, `threads N`, `layout`). It makes
+the memory calls by their Linux numbers and flags, as a libc would, and what is meant to fault
+does so in a child, whose end the case checks.
+
 ## The test files
 
 ```
@@ -85,6 +92,11 @@ test/test_smp.py          explicit ("smp"): written before SMP and threads exist
                           the shell one; threads run at once on different CPUs and end with
                           their process (exit, kill, fault, execve); fork copies one thread;
                           a signal ends the pause of the thread that waits
+test/test_mm.py           explicit ("mm"): written before the memory server existed. The kernel
+                          starts only the memory server, which manages the memory and starts init
+                          and the process server; demand paging, munmap, mprotect (W^X), MAP_FIXED,
+                          brk, a stack that grows, fork, execve, running out of memory, system
+                          calls on untouched buffers, faults from several threads at once
 ```
 
 ## Portability

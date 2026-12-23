@@ -1,43 +1,36 @@
 // SPDX-License-Identifier: MIT
 
-//! Virtual memory manager.
+//! Virtual memory: address spaces, their page tables, and every access to user memory.
 //!
-//! Manages the user half of every address space, and all access to user memory.
+//! What an address space holds is the memory server's decision: where a program's image, its
+//! stack and its other mappings go, which frame backs each page, and when. This module does what
+//! needs the page tables, on the memory server's behalf (see [`crate::memory`], its system calls):
+//! it makes an address space from a root frame, maps frames and device registers, unmaps pages
+//! and changes their protection (making every CPU forget the old translations, see
+//! [`crate::tlb`]), reports what is mapped, and takes an address space apart once nothing uses
+//! it. Every page table comes from the memory server too (a *spare* frame it passes along), and
+//! goes back to it with the address space. The frame table ([`crate::frames`]) checks all of it:
+//! only the memory server's frames are ever mapped into user space.
 //!
-//! User-space layout (every task):
+//! User space is `[USER_BASE, USER_LIMIT)` on every architecture; the kernel's half is the
+//! architecture's business. The page tables are the architecture's ([`PageTables`]): this
+//! module walks them generically (a root table and the levels below it), and the architecture
+//! encodes the entries. User space is mapped with 4 KiB pages only.
 //!
-//! ```text
-//! 0x0000_0080_0000_0000  USER_BASE       program image
-//! 0x0000_0100_0000_0000  MMAP_BASE       anonymous mmap() region
-//! 0x0000_7FFF_FFFF_F000  USER_STACK_TOP  (stack grows down)
-//! ```
-//!
-//! The page tables are the architecture's ([`PageTables`]): this module walks them generically
-//! (a root table and the levels below it), and the architecture encodes the entries and puts the
-//! kernel's half into every new address space. User space is mapped with 4 KiB pages only.
-//!
-//! Page tables and user pages are allocator frames, read and written through [`crate::arch::phys`].
+//! Page tables and user pages are frames of RAM, read and written through [`crate::arch::phys`].
 //! User memory is only ever reached through the page tables of its address space (never by
 //! dereferencing a user pointer), which also checks that it is mapped, user-accessible and, for
-//! writes, writable.
+//! writes, writable. The kernel reaches a page under its address space's lock, which unmapping
+//! takes too: so its frame cannot be freed, and reused, while the kernel copies to or from it.
 //!
-//! A driver's address space may also map a device's registers ([`map_device`]). Such pages are
-//! not memory: the kernel never reads or writes them for the task (they are not user memory to
-//! [`translate`]), a `task_fork` copy does not get them, and they are not freed with the space.
+//! The kernel itself builds one address space, at boot: the memory server's ([`boot_space`]).
 
 use crate::arch::{phys, PageTables, Paging, Prot};
-use crate::pmm::{self, PAGE_SIZE};
+use crate::frames::{self, Use, PAGE_SIZE};
 use crate::sync::Lock;
-use haisuli_abi::mman::{PROT_EXEC, PROT_WRITE};
-
-/// Serialises the changes to user page tables and the walks that copy them.
-///
-/// The threads of a task share its page tables: two of them mapping memory at once could both
-/// find a table missing and both install one, and a `task_fork` could copy tables that another
-/// thread changes. Reading them (translating user addresses) needs no lock: entries are only
-/// ever added while an address space is in use, each with one atomic write, and an address space
-/// is only destroyed once nothing uses it.
-static MAP_LOCK: Lock<()> = Lock::new(());
+use crate::tlb;
+use haisuli_abi::errno::{EACCES, EEXIST, EINVAL, ENOMEM};
+use haisuli_abi::mman::{VM_DEVICE, VM_EXEC, VM_USER, VM_WRITE};
 
 /// The bits of an address below its page: the offset in the page.
 const PAGE_OFFSET: u64 = PAGE_SIZE - 1;
@@ -52,15 +45,18 @@ const _: () = assert!(
     "the architecture's pages"
 );
 
-pub(crate) const USER_BASE: u64 = 0x0000_0080_0000_0000;
-pub(crate) const MMAP_BASE: u64 = 0x0000_0100_0000_0000;
-pub(crate) const USER_STACK_TOP: u64 = haisuli_abi::USER_STACK_TOP;
+pub(crate) const USER_BASE: u64 = haisuli_abi::USER_BASE;
 pub(crate) const USER_LIMIT: u64 = haisuli_abi::USER_LIMIT;
+const _: () = assert!(
+    USER_BASE >= (Paging::USER_ROOT_ENTRIES.start as u64) << shift(0)
+        && USER_LIMIT <= (Paging::USER_ROOT_ENTRIES.end as u64) << shift(0),
+    "user space lies in the root entries for it"
+);
 
-/// An address space: the physical address of its root page table.
+/// An address space: the physical address of its root page table, which names it.
 ///
-/// Only this module makes them, so every one (but [`AddressSpace::NONE`]) is a root that
-/// [`new_address_space`] prepared, or the kernel's.
+/// Only this module makes them, so every one (but [`AddressSpace::NONE`]) is a root that was
+/// prepared here, or the kernel's.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct AddressSpace(u64);
 
@@ -72,13 +68,40 @@ impl AddressSpace {
     pub(crate) fn kernel() -> AddressSpace {
         AddressSpace(Paging::kernel_root())
     }
+
+    /// The address space whose root is frame `root`, if there is one.
+    pub(crate) fn from_root(root: u64) -> Option<AddressSpace> {
+        (frames::state(root) == Use::Root).then_some(AddressSpace(root))
+    }
+
+    /// Its root frame: its name, for the memory server.
+    pub(crate) fn root(self) -> u64 {
+        self.0
+    }
 }
 
-/// The protection of a user mapping with the `mmap` protection `prot` (readable either way;
-/// never executable unless asked).
+/// Locks for the page tables of address spaces: [`SPACE_LOCKS`] of them, shared by the spaces
+/// whose roots have the same frame number modulo that.
+///
+/// A change to an address space's page tables happens under its lock, and so does every access
+/// of the kernel to one of its pages (the walk that finds the frame, and the copy). The hardware
+/// walks the tables without the lock: entries are changed with single writes, and what it may
+/// have cached is invalidated ([`crate::tlb`]) before a frame may be used elsewhere.
+///
+/// Nobody holds two of these locks at once (two spaces may share one).
+static LOCKS: [Lock<()>; SPACE_LOCKS] = [const { Lock::new(()) }; SPACE_LOCKS];
+const SPACE_LOCKS: usize = 32;
+
+fn lock(space: AddressSpace) -> crate::sync::Guard<'static, ()> {
+    LOCKS[(space.0 / PAGE_SIZE) as usize % SPACE_LOCKS].lock()
+}
+
+/// The protection of a user mapping with the `mmap` protection `prot`: readable by user mode
+/// unless `PROT_NONE`, never executable unless asked.
 pub(crate) fn user_prot(prot: u64) -> Prot {
+    use haisuli_abi::mman::{PROT_EXEC, PROT_READ, PROT_WRITE};
     Prot {
-        user: true,
+        user: prot & (PROT_READ | PROT_WRITE | PROT_EXEC) != 0,
         write: prot & PROT_WRITE != 0,
         exec: prot & PROT_EXEC != 0,
     }
@@ -102,79 +125,411 @@ fn idx(virt: u64, level: usize) -> usize {
     ((virt >> shift(level)) as usize) & (TABLE_ENTRIES - 1)
 }
 
+/// Whether `virt` is a page-aligned user address.
+fn is_user_page(virt: u64) -> bool {
+    (USER_BASE..USER_LIMIT).contains(&virt) && virt & PAGE_OFFSET == 0
+}
+
 /// Makes `space` this CPU's address space (unless it is already).
 pub(crate) fn switch(space: AddressSpace) {
+    tlb::activate(space.0);
     Paging::activate(space.0);
 }
 
-/// Create an address space that shares the kernel mapping and has no user pages.
-pub(crate) fn new_address_space() -> Option<AddressSpace> {
-    let root = pmm::alloc_zeroed()?;
+// ---- Building page tables ---------------------------------------------------------------------
+
+/// Why a page could not be mapped.
+enum MapError {
+    /// A page table is missing, and there is no frame for it.
+    NoTable,
+    /// A page is mapped there already.
+    Exists,
+}
+
+/// The page-level table that maps `virt` in `space`, making the missing tables on the way with
+/// frames from `new_table` (which takes them from the frame table). Call with the space's lock
+/// held.
+fn page_table_for(
+    space: AddressSpace,
+    virt: u64,
+    new_table: &mut impl FnMut() -> Option<u64>,
+) -> Result<u64, MapError> {
+    let mut t = space.0;
+    for lvl in 0..PAGE_LEVEL {
+        let e = entry(t, idx(virt, lvl));
+        t = if Paging::is_present(e) {
+            Paging::target(e)
+        } else {
+            let f = new_table().ok_or(MapError::NoTable)?;
+            phys::zero(f, PAGE_SIZE as usize);
+            set_entry(t, idx(virt, lvl), Paging::table_entry(f));
+            f
+        };
+    }
+    Ok(t)
+}
+
+/// The page-level table that maps `virt` in `space`, if there is one. Call with the space's
+/// lock held.
+fn existing_page_table(space: AddressSpace, virt: u64) -> Option<u64> {
+    let mut t = space.0;
+    for lvl in 0..PAGE_LEVEL {
+        let e = entry(t, idx(virt, lvl));
+        if !Paging::is_present(e) {
+            return None;
+        }
+        t = Paging::target(e);
+    }
+    Some(t)
+}
+
+/// Takes page tables from the memory server's `spares`, zeroing each word it takes.
+fn from_spares(spares: &mut [u64]) -> impl FnMut() -> Option<u64> + '_ {
+    move || {
+        let slot = spares
+            .iter_mut()
+            .find(|f| **f != 0 && frames::take_table(**f))?;
+        Some(core::mem::take(slot))
+    }
+}
+
+// ---- The memory server's address spaces ----------------------------------------------------------
+
+/// Makes free frame `root` the root of a new, empty address space.
+pub(crate) fn space_new(root: u64) -> Result<AddressSpace, i64> {
+    if !frames::take_root(root) {
+        return Err(-EINVAL);
+    }
+    phys::zero(root, PAGE_SIZE as usize);
+    Paging::init_root(root);
+    Ok(AddressSpace(root))
+}
+
+/// Maps `frames` at the pages from `virt` on in `space`, with `prot`; zeroes each first if
+/// `zero` (then it must be free). Page tables come from `spares`.
+///
+/// Returns how many pages it mapped; if none, why not (`-ENOMEM`: no spare for a page table).
+pub(crate) fn map(
+    space: AddressSpace,
+    virt: u64,
+    frames: &[u64],
+    prot: Prot,
+    zero: bool,
+    spares: &mut [u64],
+) -> Result<usize, i64> {
+    if prot.write && prot.exec {
+        return Err(-EACCES);
+    }
+    let mut mapped = 0;
+    let mut failure = 0;
+    let mut new_table = from_spares(spares);
+    for (i, &frame) in frames.iter().enumerate() {
+        let va = virt.wrapping_add(i as u64 * PAGE_SIZE);
+        if !is_user_page(va) {
+            failure = -EINVAL;
+            break;
+        }
+        // The frame first: only the memory server's own, which nothing maps yet if it is to be
+        // zeroed (nothing could then see it change).
+        if !frames::map_ref(frame, zero) {
+            failure = -EINVAL;
+            break;
+        }
+        if zero {
+            phys::zero(frame, PAGE_SIZE as usize);
+        }
+        let serialised = lock(space);
+        let installed = page_table_for(space, va, &mut new_table).and_then(|t| {
+            if Paging::is_present(entry(t, idx(va, PAGE_LEVEL))) {
+                return Err(MapError::Exists);
+            }
+            set_entry(t, idx(va, PAGE_LEVEL), Paging::page_entry(frame, prot));
+            Ok(())
+        });
+        drop(serialised);
+        if let Err(e) = installed {
+            frames::unmap_ref(frame);
+            failure = match e {
+                MapError::NoTable => -ENOMEM,
+                MapError::Exists => -EEXIST,
+            };
+            break;
+        }
+        mapped += 1;
+    }
+    Paging::sync_tables();
+    if mapped == 0 && !frames.is_empty() {
+        Err(failure)
+    } else {
+        Ok(mapped)
+    }
+}
+
+/// Maps `pages` pages of device registers at physical `regs` (page aligned) at `virt` in
+/// `space`, for its task's own use; page tables come from `spares`. Returns how many it mapped.
+///
+/// Only for a device that the machine describes (see [`crate::device`]): its registers are not
+/// memory, so they have no record in the frame table, and are never listed as freed.
+pub(crate) fn map_device(
+    space: AddressSpace,
+    virt: u64,
+    regs: u64,
+    pages: u64,
+    spares: &mut [u64],
+) -> Result<usize, i64> {
+    let prot = Prot {
+        user: true,
+        write: true,
+        exec: false,
+    };
+    let mut mapped = 0;
+    let mut failure = 0;
+    let mut new_table = from_spares(spares);
+    for i in 0..pages {
+        let va = virt.wrapping_add(i * PAGE_SIZE);
+        if !is_user_page(va) {
+            failure = -EINVAL;
+            break;
+        }
+        let serialised = lock(space);
+        let installed = page_table_for(space, va, &mut new_table).and_then(|t| {
+            if Paging::is_present(entry(t, idx(va, PAGE_LEVEL))) {
+                return Err(MapError::Exists);
+            }
+            let e = Paging::device_entry(regs + i * PAGE_SIZE, prot);
+            set_entry(t, idx(va, PAGE_LEVEL), e);
+            Ok(())
+        });
+        drop(serialised);
+        if let Err(e) = installed {
+            failure = match e {
+                MapError::NoTable => -ENOMEM,
+                MapError::Exists => -EEXIST,
+            };
+            break;
+        }
+        mapped += 1;
+    }
+    Paging::sync_tables();
+    if mapped == 0 && pages > 0 {
+        Err(failure)
+    } else {
+        Ok(mapped)
+    }
+}
+
+/// Unmaps the mapped pages among the `count` from `virt` on in `space` (`count` at most
+/// `freed.len()`); writes the frames that became free to `freed` and returns how many.
+///
+/// Every CPU has forgotten the pages before a frame is counted free.
+pub(crate) fn unmap(space: AddressSpace, virt: u64, count: usize, freed: &mut [u64]) -> usize {
+    let count = count.min(freed.len());
+    let mut taken = 0;
+    {
+        let _serialised = lock(space);
+        for i in 0..count as u64 {
+            let va = virt.wrapping_add(i * PAGE_SIZE);
+            if !is_user_page(va) {
+                break;
+            }
+            let Some(t) = existing_page_table(space, va) else {
+                continue;
+            };
+            let e = entry(t, idx(va, PAGE_LEVEL));
+            if !Paging::is_present(e) {
+                continue;
+            }
+            set_entry(t, idx(va, PAGE_LEVEL), 0);
+            if !Paging::is_device(e) {
+                freed[taken] = Paging::target(e);
+                taken += 1;
+            }
+        }
+    }
+    tlb::shootdown(space.0);
+    let mut n = 0;
+    for i in 0..taken {
+        if frames::unmap_ref(freed[i]) {
+            freed[n] = freed[i];
+            n += 1;
+        }
+    }
+    n
+}
+
+/// Changes the protection of the mapped pages among the `count` from `virt` on in `space` to
+/// `prot`; returns how many. Every CPU has forgotten the old protection when it returns.
+pub(crate) fn protect(space: AddressSpace, virt: u64, count: u64, prot: Prot) -> Result<u64, i64> {
+    if prot.write && prot.exec {
+        return Err(-EACCES);
+    }
+    let mut changed = 0;
+    {
+        let _serialised = lock(space);
+        for i in 0..count {
+            let va = virt.wrapping_add(i * PAGE_SIZE);
+            if !is_user_page(va) {
+                break;
+            }
+            let Some(t) = existing_page_table(space, va) else {
+                continue;
+            };
+            let e = entry(t, idx(va, PAGE_LEVEL));
+            if !Paging::is_present(e) || Paging::is_device(e) {
+                continue;
+            }
+            set_entry(
+                t,
+                idx(va, PAGE_LEVEL),
+                Paging::page_entry(Paging::target(e), prot),
+            );
+            changed += 1;
+        }
+    }
+    if changed > 0 {
+        tlb::shootdown(space.0);
+    }
+    Ok(changed)
+}
+
+/// What a page entry says, for the memory server: the frame and the `VM_*` bits.
+fn describe(e: u64) -> u64 {
+    let prot = Paging::page_prot(e);
+    let mut flags = 0;
+    if prot.write {
+        flags |= VM_WRITE;
+    }
+    if prot.exec {
+        flags |= VM_EXEC;
+    }
+    if prot.user {
+        flags |= VM_USER;
+    }
+    if Paging::is_device(e) {
+        flags |= VM_DEVICE;
+    }
+    Paging::target(e) | flags
+}
+
+/// Writes the mapped pages of `[from, to)` in `space` to `out`, as `[address, mapping]` pairs,
+/// lowest first; returns how many.
+pub(crate) fn mappings(space: AddressSpace, from: u64, to: u64, out: &mut [[u64; 2]]) -> usize {
+    let from = from.max(USER_BASE) & !PAGE_OFFSET;
+    let to = to.min(USER_LIMIT);
+    let mut n = 0;
+    let _serialised = lock(space);
+    let mut va = from;
+    'pages: while va < to && n < out.len() {
+        // Skip whole tables that are missing.
+        let mut t = space.0;
+        for lvl in 0..PAGE_LEVEL {
+            let e = entry(t, idx(va, lvl));
+            if !Paging::is_present(e) {
+                let span = 1u64 << shift(lvl);
+                va = (va & !(span - 1)).saturating_add(span);
+                continue 'pages;
+            }
+            t = Paging::target(e);
+        }
+        let e = entry(t, idx(va, PAGE_LEVEL));
+        if Paging::is_present(e) {
+            out[n] = [va, describe(e)];
+            n += 1;
+        }
+        va += PAGE_SIZE;
+    }
+    n
+}
+
+/// Takes address space `space` apart, which nothing uses: unmaps its pages and frees its page
+/// tables, writing the frames that became free to `freed`; returns how many.
+///
+/// It stops when `freed` is full, and goes on from there the next time. The root comes last: the
+/// space is gone once it is listed.
+pub(crate) fn destroy(space: AddressSpace, freed: &mut [u64]) -> usize {
+    let _serialised = lock(space);
+    let mut n = 0;
+    let root = space.0;
+    for i in Paging::USER_ROOT_ENTRIES {
+        let e = entry(root, i);
+        if Paging::is_present(e) {
+            if n == freed.len() || !destroy_table(Paging::target(e), 1, freed, &mut n) {
+                return n;
+            }
+            set_entry(root, i, 0);
+        }
+    }
+    if n == freed.len() {
+        return n;
+    }
+    frames::release_table(root);
+    freed[n] = root;
+    n + 1
+}
+
+/// [`destroy`] below the root: empties the table at `table`, at `level`, and frees it; returns
+/// whether it is gone (rather than stopped because `freed` is full).
+fn destroy_table(table: u64, level: usize, freed: &mut [u64], n: &mut usize) -> bool {
+    for i in 0..TABLE_ENTRIES {
+        let e = entry(table, i);
+        if !Paging::is_present(e) {
+            continue;
+        }
+        if *n == freed.len() {
+            return false;
+        }
+        if level == PAGE_LEVEL {
+            if !Paging::is_device(e) && frames::unmap_ref(Paging::target(e)) {
+                freed[*n] = Paging::target(e);
+                *n += 1;
+            }
+        } else if !destroy_table(Paging::target(e), level + 1, freed, n) {
+            return false;
+        }
+        set_entry(table, i, 0);
+    }
+    if *n == freed.len() {
+        return false;
+    }
+    frames::release_table(table);
+    freed[*n] = table;
+    *n += 1;
+    true
+}
+
+// ---- The kernel's own address space: the memory server's, at boot -----------------------------
+
+/// Makes an empty address space at boot, with a frame of the kernel's own taking.
+pub(crate) fn boot_space() -> Option<AddressSpace> {
+    let root = frames::boot_take(Use::Root)?;
     Paging::init_root(root);
     Some(AddressSpace(root))
 }
 
-/// Maps one user page.
+/// Maps fresh pages at boot covering `[virt, virt + size)` in `space`, with frames of the
+/// kernel's own taking, which then become the memory server's (mapped).
 ///
-/// # Panics
-///
-/// Panics if `frame` is not an allocator frame: user space must never see
-/// kernel memory.
-fn map_user(space: AddressSpace, virt: u64, frame: u64, prot: Prot) -> Result<(), ()> {
-    // User space must never see kernel memory: only allocator frames.
-    assert!(
-        phys::is_managed(frame),
-        "mapping a non-allocator frame {:#x} into user space",
-        frame
-    );
-    set_user_entry(space, virt, Paging::page_entry(frame, prot))
-}
-
-/// Installs the page entry `page` for user address `virt` (page aligned), making the tables on
-/// the way as needed; fails if out of memory, or if a page is mapped there already.
-fn set_user_entry(space: AddressSpace, virt: u64, page: u64) -> Result<(), ()> {
-    if !(USER_BASE..USER_LIMIT).contains(&virt) || virt & PAGE_OFFSET != 0 {
-        return Err(());
-    }
-    let mut t = space.0;
-    for lvl in 0..PAGE_LEVEL {
-        let e = entry(t, idx(virt, lvl));
-        t = if !Paging::is_present(e) {
-            let f = pmm::alloc_zeroed().ok_or(())?;
-            set_entry(t, idx(virt, lvl), Paging::table_entry(f));
-            f
-        } else {
-            Paging::target(e)
-        };
-    }
-    if Paging::is_present(entry(t, idx(virt, PAGE_LEVEL))) {
-        return Err(());
-    }
-    set_entry(t, idx(virt, PAGE_LEVEL), page);
-    Ok(())
-}
-
-/// Allocates, fills and maps fresh user pages covering `[virt, virt + size)`.
-///
-/// `data` is placed at `virt` (which need not be page aligned); the rest is
-/// zero. Fails if out of memory or if a page is already mapped; pages mapped
-/// before the failure stay mapped (they are freed with the address space).
-pub(crate) fn map_init(
+/// `data` is placed at `virt` (which need not be page aligned); the rest is zero. Fails if out
+/// of memory or if a page is already mapped.
+pub(crate) fn boot_map(
     space: AddressSpace,
     virt: u64,
     size: u64,
     data: &[u8],
     prot: Prot,
 ) -> Result<(), ()> {
-    let _serialised = MAP_LOCK.lock();
     let end = virt.checked_add(size).ok_or(())?;
     if (data.len() as u64) > size {
         return Err(());
     }
     let data_end = virt + data.len() as u64;
     let mut page = virt & !PAGE_OFFSET;
+    let mut new_table = || frames::boot_take(Use::Table);
     while page < end {
-        let f = pmm::alloc_zeroed().ok_or(())?;
+        if !is_user_page(page) {
+            return Err(());
+        }
+        let f = frames::boot_take(Use::Mapped(1)).ok_or(())?;
         // Part of `data` that falls into this page.
         let lo = page.max(virt);
         let hi = (page + PAGE_SIZE).min(data_end);
@@ -184,89 +539,62 @@ pub(crate) fn map_init(
                 &data[(lo - virt) as usize..(hi - virt) as usize],
             );
         }
-        if map_user(space, page, f, prot).is_err() {
-            pmm::free_frame(f);
+        let t = page_table_for(space, page, &mut new_table).map_err(|_| ())?;
+        if Paging::is_present(entry(t, idx(page, PAGE_LEVEL))) {
             return Err(());
         }
+        set_entry(t, idx(page, PAGE_LEVEL), Paging::page_entry(f, prot));
         page += PAGE_SIZE;
     }
     Ok(())
 }
 
-/// Maps the device registers at physical `regs` (page aligned), `pages` pages of them, at
-/// `virt` in `space`, for the task's own use.
-///
-/// Only for a device that the machine describes (see [`crate::device`]): its registers are not
-/// memory, so they are neither copied by [`clone_user_space`] nor freed by
-/// [`destroy_user_space`]. Fails if out of memory for page tables or if a page is already
-/// mapped; pages mapped before the failure stay mapped.
-pub(crate) fn map_device(space: AddressSpace, virt: u64, regs: u64, pages: u64) -> Result<(), ()> {
-    let _serialised = MAP_LOCK.lock();
-    let prot = Prot {
-        user: true,
-        write: true,
-        exec: false,
-    };
-    for i in 0..pages {
-        let entry = Paging::device_entry(regs + i * PAGE_SIZE, prot);
-        set_user_entry(space, virt + i * PAGE_SIZE, entry)?;
-    }
-    Ok(())
-}
+// ---- Access to user memory ----------------------------------------------------------------------
 
-/// Walks the page tables for a user address and returns its physical address and protection.
+/// Calls `f` with the physical address of user address `va` in `space`, under the space's lock,
+/// if the page is mapped user memory (writable, if `write`); `None` if it is not.
 ///
-/// Device registers ([`map_device`]) are not user memory: they are not found.
-pub(crate) fn translate(space: AddressSpace, virt: u64) -> Option<(u64, Prot)> {
-    if !(USER_BASE..USER_LIMIT).contains(&virt) {
+/// Device registers are not memory: they are never found.
+fn with_page<R>(space: AddressSpace, va: u64, write: bool, f: impl FnOnce(u64) -> R) -> Option<R> {
+    if !(USER_BASE..USER_LIMIT).contains(&va) {
         return None; // The kernel's half is not walked here.
     }
-    let mut t = space.0;
-    for lvl in 0..PAGE_LEVEL {
-        let e = entry(t, idx(virt, lvl));
-        if !Paging::is_present(e) {
-            return None;
-        }
-        t = Paging::target(e);
-    }
-    let e = entry(t, idx(virt, PAGE_LEVEL));
+    let _serialised = lock(space);
+    let t = existing_page_table(space, va)?;
+    let e = entry(t, idx(va, PAGE_LEVEL));
     if !Paging::is_present(e) || Paging::is_device(e) {
         return None;
     }
-    Some((
-        Paging::target(e) | (virt & PAGE_OFFSET),
-        Paging::page_prot(e),
-    ))
+    let prot = Paging::page_prot(e);
+    if !prot.user || (write && !prot.write) {
+        return None;
+    }
+    Some(f(Paging::target(e) | (va & PAGE_OFFSET)))
 }
 
-/// Returns whether `[ptr, ptr + len)` is entirely mapped user memory (writable if `write`).
-pub(crate) fn user_range_ok(space: AddressSpace, ptr: u64, len: u64, write: bool) -> bool {
+/// The first page of `[ptr, ptr + len)` in `space` that is not mapped user memory (writable if
+/// `write`), if any; `Err` if the range is not in user space at all.
+pub(crate) fn first_missing(
+    space: AddressSpace,
+    ptr: u64,
+    len: u64,
+    write: bool,
+) -> Result<Option<u64>, ()> {
     if len == 0 {
-        return true;
+        return Ok(None);
     }
-    let end = match ptr.checked_add(len) {
-        Some(e) => e,
-        None => return false,
-    };
+    let end = ptr.checked_add(len).ok_or(())?;
     if ptr < USER_BASE || end > USER_LIMIT {
-        return false;
+        return Err(());
     }
-    let mut a = ptr & !PAGE_OFFSET;
-    while a < end {
-        match translate(space, a) {
-            Some((_, prot)) if prot.user && (!write || prot.write) => {}
-            _ => return false,
+    let mut page = ptr & !PAGE_OFFSET;
+    while page < end {
+        if with_page(space, page, write, |_| ()).is_none() {
+            return Ok(Some(page));
         }
-        a += PAGE_SIZE;
+        page += PAGE_SIZE;
     }
-    true
-}
-
-/// Physical address of user address `va`, which `user_range_ok` accepted.
-fn user_phys(space: AddressSpace, va: u64) -> u64 {
-    translate(space, va)
-        .expect("validated user page vanished")
-        .0
+    Ok(None)
 }
 
 /// Bytes from `va` to the end of its page.
@@ -274,37 +602,44 @@ fn page_rest(va: u64) -> u64 {
     PAGE_SIZE - (va & (PAGE_SIZE - 1))
 }
 
-/// Copy `src` to user memory at `dst` in address space `space`.
+/// Copies `src` to user memory at `dst` in address space `space`; `false` if part of it is not
+/// mapped and writable (then what came before may have been written).
 pub(crate) fn copy_to_user(space: AddressSpace, dst: u64, src: &[u8]) -> bool {
-    if !user_range_ok(space, dst, src.len() as u64, true) {
-        return false;
-    }
     let mut done = 0;
     while done < src.len() {
-        let va = dst + done as u64;
+        let Some(va) = dst.checked_add(done as u64) else {
+            return false;
+        };
         let n = (page_rest(va) as usize).min(src.len() - done);
-        phys::write(user_phys(space, va), &src[done..done + n]);
+        let chunk = &src[done..done + n];
+        if with_page(space, va, true, |pa| phys::write(pa, chunk)).is_none() {
+            return false;
+        }
         done += n;
     }
     true
 }
 
-/// Fill `dst` from user memory at `src` in address space `space`.
+/// Fills `dst` from user memory at `src` in address space `space`; `false` if part of it is
+/// not mapped.
 pub(crate) fn copy_from_user(space: AddressSpace, src: u64, dst: &mut [u8]) -> bool {
-    if !user_range_ok(space, src, dst.len() as u64, false) {
-        return false;
-    }
     let mut done = 0;
     while done < dst.len() {
-        let va = src + done as u64;
+        let Some(va) = src.checked_add(done as u64) else {
+            return false;
+        };
         let n = (page_rest(va) as usize).min(dst.len() - done);
-        phys::read(user_phys(space, va), &mut dst[done..done + n]);
+        let chunk = &mut dst[done..done + n];
+        if with_page(space, va, false, |pa| phys::read(pa, chunk)).is_none() {
+            return false;
+        }
         done += n;
     }
     true
 }
 
-/// Copy `len` bytes of user memory from one address space to another.
+/// Copies `len` bytes of user memory from one address space to another, through a buffer of
+/// the kernel's (so that it never holds the locks of both).
 pub(crate) fn copy_user_to_user(
     dst_space: AddressSpace,
     dst: u64,
@@ -312,97 +647,37 @@ pub(crate) fn copy_user_to_user(
     src: u64,
     len: u64,
 ) -> bool {
-    if !user_range_ok(src_space, src, len, false) || !user_range_ok(dst_space, dst, len, true) {
-        return false;
-    }
+    let mut buf = [0u8; 256];
     let mut done = 0;
     while done < len {
-        let (s, d) = (src + done, dst + done);
-        let n = page_rest(s).min(page_rest(d)).min(len - done);
-        phys::copy(user_phys(dst_space, d), user_phys(src_space, s), n as usize);
-        done += n;
+        let n = (len - done).min(buf.len() as u64) as usize;
+        let (Some(s), Some(d)) = (src.checked_add(done), dst.checked_add(done)) else {
+            return false;
+        };
+        if !copy_from_user(src_space, s, &mut buf[..n]) || !copy_to_user(dst_space, d, &buf[..n]) {
+            return false;
+        }
+        done += n as u64;
     }
     true
 }
 
-/// What [`walk`] visits.
-enum Visit {
-    /// A mapped user page: its virtual address and page entry.
-    Page(u64, u64),
-    /// A page table below the root, once everything below it has been visited.
-    Table(u64),
-}
-
-/// Visits the user part of `space`, depth first: every mapped page, and every table below the
-/// root after what it points to (so that the tables can be freed as they are visited).
-fn walk(space: AddressSpace, mut f: impl FnMut(Visit)) {
-    for i in Paging::USER_ROOT_ENTRIES {
-        let e = entry(space.0, i);
-        if Paging::is_present(e) {
-            walk_table(Paging::target(e), 1, (i as u64) << shift(0), &mut f);
-        }
+/// Copies `data` into frame `frame` at `offset`, for the memory server: the frame must be its
+/// own, and the copy within the page.
+pub(crate) fn frame_write(frame: u64, offset: u64, data: &[u8]) -> Result<(), i64> {
+    let end = offset.checked_add(data.len() as u64).ok_or(-EINVAL)?;
+    if end > PAGE_SIZE || !frames::is_servers(frame) {
+        return Err(-EINVAL);
     }
+    phys::write(frame + offset, data);
+    Ok(())
 }
 
-/// [`walk`] below the root: the table at `table`, at `level`, which maps the addresses from
-/// `base` on.
-fn walk_table(table: u64, level: usize, base: u64, f: &mut impl FnMut(Visit)) {
-    for i in 0..TABLE_ENTRIES {
-        let e = entry(table, i);
-        if !Paging::is_present(e) {
-            continue;
-        }
-        let virt = base | (i as u64) << shift(level);
-        if level == PAGE_LEVEL {
-            f(Visit::Page(virt, e));
-        } else {
-            walk_table(Paging::target(e), level + 1, virt, f);
-        }
+/// Copies the page of frame `src` into frame `dst`, for the memory server: both its own.
+pub(crate) fn frame_copy(dst: u64, src: u64) -> Result<(), i64> {
+    if !frames::is_servers(dst) || !frames::is_servers(src) {
+        return Err(-EINVAL);
     }
-    f(Visit::Table(table));
-}
-
-/// Deep-copy all user pages (used by `task_fork`; no copy-on-write yet).
-pub(crate) fn clone_user_space(src: AddressSpace) -> Option<AddressSpace> {
-    let dst = new_address_space()?;
-    let serialised = MAP_LOCK.lock();
-    let mut ok = true;
-    walk(src, |visit| {
-        let Visit::Page(virt, e) = visit else {
-            return;
-        };
-        // Device registers stay the driver's own: the copy (never privileged) gets none.
-        if !ok || Paging::is_device(e) {
-            return;
-        }
-        let Some(f) = pmm::alloc_frame() else {
-            ok = false;
-            return;
-        };
-        phys::copy(f, Paging::target(e), PAGE_SIZE as usize);
-        // The same permissions; the CPU's record of use starts afresh for the copy.
-        if map_user(dst, virt, f, Paging::page_prot(e)).is_err() {
-            pmm::free_frame(f);
-            ok = false;
-        }
-    });
-    drop(serialised);
-    if !ok {
-        destroy_user_space(dst);
-        return None;
-    }
-    Some(dst)
-}
-
-/// Frees every user page and page table, then the root itself.
-///
-/// Never call this on an address space that a CPU uses.
-pub(crate) fn destroy_user_space(space: AddressSpace) {
-    walk(space, |visit| match visit {
-        // Device registers are not the allocator's.
-        Visit::Page(_, e) if Paging::is_device(e) => {}
-        Visit::Page(_, e) => pmm::free_frame(Paging::target(e)),
-        Visit::Table(table) => pmm::free_frame(table),
-    });
-    pmm::free_frame(space.0);
+    phys::copy(dst, src, PAGE_SIZE as usize);
+    Ok(())
 }

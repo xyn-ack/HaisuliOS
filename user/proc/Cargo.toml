@@ -2,7 +2,7 @@
 
 [package]
 name = "proc"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 description = "HaisuliOS process server: POSIX processes and signals on top of the kernel's tasks"
 license = "MIT"
