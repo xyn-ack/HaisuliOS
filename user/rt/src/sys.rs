@@ -835,10 +835,10 @@ pub fn task_cont(tid: u64) -> Result<()> {
     check(invoke(Sys::TaskCont(tid))).map(drop)
 }
 
-/// Makes a thread of task `tid` enter a handler (task manager only; see
-/// [`crate::abi::upcall`]).
-pub fn task_upcall(tid: u64, request: &[u64; upcall::WORDS]) -> Result<()> {
-    check(invoke(Sys::TaskUpcall { tid, request })).map(drop)
+/// Makes a thread of task `tid` enter a handler, and returns the id of that thread (task manager
+/// only; see [`crate::abi::upcall`]).
+pub fn task_upcall(tid: u64, request: &[u64; upcall::WORDS]) -> Result<u64> {
+    check(invoke(Sys::TaskUpcall { tid, request }))
 }
 
 /// Reports what task `tid` is doing.

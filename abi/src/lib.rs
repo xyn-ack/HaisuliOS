@@ -192,7 +192,8 @@ pub mod nr {
     pub const TASK_STOP: u64 = 0x1013;
     /// `(tid)`: schedules a stopped task again. Task manager only.
     pub const TASK_CONT: u64 = 0x1014;
-    /// `(tid, *const [u64; upcall::WORDS])`: makes a thread of task `tid` enter a handler.
+    /// `(tid, *const [u64; upcall::WORDS])`: makes a thread of task `tid` enter a handler, and
+    /// returns the id of that thread (the one the kernel picked, unless the request names one).
     ///
     /// See [`upcall`](super::upcall). Fails with `-EBUSY` while an earlier upcall for the task
     /// has not been entered yet. Task manager only.
