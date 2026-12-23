@@ -8,17 +8,19 @@
 //! [`UserRegs`] reads it) and, for files, memory and threads, the architecture's Linux numbers
 //! ([`haisuli_abi::nr`]), so that a future libc port is easy; the result is a negative errno on
 //! error. POSIX process management is not here: the process server implements it on top of the
-//! task control calls.
+//! task control calls. Nor is memory management: the memory system calls go to the memory
+//! server ([`task::forward`]), and the calls it makes are in [`memory`].
 
 use crate::arch::{UserContext, UserRegs};
 use crate::fs::{self, Transfer};
 use crate::task::{self, Access, Why};
-use crate::{clock, device, irq, serial, vmm};
+use crate::{clock, device, irq, memory, serial, vmm};
 use haisuli_abi::console::{OP_READ, OP_WRITE};
 use haisuli_abi::errno::{EBADF, EFAULT, ENAMETOOLONG, ENOSYS, EPERM};
 #[cfg(target_arch = "x86_64")]
 use haisuli_abi::fcntl::AT_FDCWD;
 use haisuli_abi::fcntl::PATH_MAX;
+use haisuli_abi::mm;
 use haisuli_abi::nr;
 
 /// Called by the architecture's system call entry with the saved user registers; the result
@@ -28,7 +30,8 @@ use haisuli_abi::nr;
 /// thread may end, wait, or enter its pending upcall, which redirects `f` to a handler.
 pub(crate) extern "C" fn syscall_dispatch(f: &mut UserContext) {
     let nr = f.syscall_nr();
-    let [a0, a1, a2, a3, _, _] = f.syscall_args();
+    let args = f.syscall_args();
+    let [a0, a1, a2, a3, a4, a5] = args;
     let ret: i64 = match nr {
         nr::READ => sys_read(a0, a1, a2),
         nr::WRITE => sys_write(a0, a1, a2),
@@ -42,7 +45,10 @@ pub(crate) extern "C" fn syscall_dispatch(f: &mut UserContext) {
         nr::DUP3 => task::dup3(a0, a1, a2),
         nr::FCNTL => task::fcntl(a0, a1, a2),
         nr::GETDENTS64 => sys_getdents64(a0, a1, a2),
-        nr::MMAP => task::mmap(a1, a2),
+        nr::MMAP => task::forward(mm::OP_MMAP, args),
+        nr::MUNMAP => task::forward(mm::OP_MUNMAP, args),
+        nr::MPROTECT => task::forward(mm::OP_MPROTECT, args),
+        nr::BRK => task::forward(mm::OP_BRK, args),
         nr::SCHED_YIELD => task::yield_now(),
         nr::CLONE => task::clone(f, a0, a1),
         nr::EXIT => task::thread_exit(),
@@ -57,6 +63,7 @@ pub(crate) extern "C" fn syscall_dispatch(f: &mut UserContext) {
         nr::IPC_REPLY => task::ipc_reply(a0, a1),
         nr::IPC_READ => task::ipc_transfer(a0, a1, a2, a3, false),
         nr::IPC_WRITE => task::ipc_transfer(a0, a1, a2, a3, true),
+        nr::IPC_ARGS => task::ipc_args(a0, a1),
         nr::IRQ_BIND => irq::bind(a0),
         nr::IRQ_ACK => irq::ack(a0),
         nr::SVC_REGISTER => task::svc_register(a0),
@@ -66,17 +73,30 @@ pub(crate) extern "C" fn syscall_dispatch(f: &mut UserContext) {
         nr::SERIAL_WRITE => sys_serial_write(a0, a1),
         nr::TASK_SELF => task::current_tid() as i64,
         nr::TASK_EXIT => task::end_current(Why::Exit),
-        nr::TASK_FORK => task::task_fork(a0),
+        nr::TASK_FORK => task::task_fork(a0, a1),
         nr::TASK_KILL => task::task_kill(a0),
         nr::TASK_STOP => task::task_stop(a0),
         nr::TASK_CONT => task::task_cont(a0),
         nr::TASK_UPCALL => task::task_upcall(a0, a1),
         nr::TASK_INFO => task::task_info(a0, a1, a2),
-        nr::TASK_EXEC => task::task_exec(a0, a1, a2, a3),
-        nr::TASK_SPAWN => task::task_spawn(a0, a1, a2),
+        nr::TASK_EXEC => task::task_exec(a0, a1, a2),
+        nr::TASK_SPAWN => task::task_spawn(a0, a1),
+        nr::TASK_SPACE => task::task_space(a0),
         nr::POWER_OFF => task::power_off(),
         nr::DEVICE_INFO => device::info(a0, a1, a2),
         nr::DEVICE_GRANT => device::grant(a0),
+        nr::VM_SPACE_NEW => memory::space_new(a0),
+        nr::VM_SPACE_DESTROY => memory::space_destroy(a0, a1, a2),
+        nr::VM_MAP => memory::map(a0, a1, a2, a3, a4, a5),
+        nr::VM_UNMAP => memory::unmap(a0, a1, a2, a3),
+        nr::VM_PROTECT => memory::protect(a0, a1, a2, a3),
+        nr::VM_WALK => memory::walk(a0, a1, a2, a3, a4),
+        nr::VM_MAP_DEVICE => memory::map_device(a0, a1, a2, a3),
+        nr::FRAME_WRITE => memory::frame_write(a0, a1, a2, a3),
+        nr::FRAME_COPY => memory::frame_copy(a0, a1),
+        nr::MEM_RANGES => memory::mem_ranges(a0, a1),
+        nr::MODULE_INFO => memory::module_info(a0, a1),
+        nr::MODULE_READ => memory::module_read(a0, a1, a2, a3),
         _ => -ENOSYS,
     };
     f.set_return(ret);
@@ -93,14 +113,15 @@ fn sys_read(fd: u64, buf: u64, len: u64) -> i64 {
     let Some(ofd) = task::description(fd) else {
         return -EBADF;
     };
-    let space = task::current_space();
-    if !vmm::user_range_ok(space, buf, len, true) {
+    // The pages present (a new mapping's may have no memory yet): the file system copies
+    // under its lock, the console server while the caller waits.
+    if !task::user_buffer(buf, len, true) {
         return -EFAULT;
     }
     if len == 0 {
         return 0;
     }
-    match fs::read(ofd.index(), space, buf, len) {
+    match fs::read(ofd.index(), task::current_space(), buf, len) {
         Transfer::Done(n) => n,
         Transfer::Console => task::console_call(OP_READ, buf, len, Access::WriteOnly),
     }
@@ -113,14 +134,13 @@ fn sys_write(fd: u64, buf: u64, len: u64) -> i64 {
     let Some(ofd) = task::description(fd) else {
         return -EBADF;
     };
-    let space = task::current_space();
-    if !vmm::user_range_ok(space, buf, len, false) {
+    if !task::user_buffer(buf, len, false) {
         return -EFAULT;
     }
     if len == 0 {
         return 0;
     }
-    match fs::write(ofd.index(), space, buf, len) {
+    match fs::write(ofd.index(), task::current_space(), buf, len) {
         Transfer::Done(n) => n,
         Transfer::Console => task::console_call(OP_WRITE, buf, len, Access::ReadOnly),
     }
@@ -143,11 +163,10 @@ fn sys_getdents64(fd: u64, buf: u64, len: u64) -> i64 {
     let Some(ofd) = task::description(fd) else {
         return -EBADF;
     };
-    let space = task::current_space();
-    if !vmm::user_range_ok(space, buf, len, true) {
+    if !task::user_buffer(buf, len, true) {
         return -EFAULT;
     }
-    fs::getdents(ofd.index(), space, buf, len)
+    fs::getdents(ofd.index(), task::current_space(), buf, len)
 }
 
 /// Copies the NUL-terminated string at user address `ptr` into `buf` and
@@ -156,10 +175,9 @@ fn sys_getdents64(fd: u64, buf: u64, len: u64) -> i64 {
 /// A string that does not end within `buf` is `-ENAMETOOLONG`. Bytes are
 /// copied one at a time, so a string may end right before an unmapped page.
 fn user_string(ptr: u64, buf: &mut [u8]) -> Result<usize, i64> {
-    let space = task::current_space();
     for (i, out) in buf.iter_mut().enumerate() {
         let mut byte = [0u8];
-        if !vmm::copy_from_user(space, ptr.wrapping_add(i as u64), &mut byte) {
+        if !task::copy_in(ptr.wrapping_add(i as u64), &mut byte) {
             return Err(-EFAULT);
         }
         if byte[0] == 0 {
@@ -192,10 +210,10 @@ fn serial_out(buf: u64, len: u64, raw: bool) -> i64 {
     /// Most bytes one call writes; more is cut off (a log line, not a file).
     const SERIAL_OUT_MAX: u64 = 4096;
     let len = len.min(SERIAL_OUT_MAX);
-    let space = task::current_space();
-    if !vmm::user_range_ok(space, buf, len, false) {
+    if !task::user_buffer(buf, len, false) {
         return -EFAULT;
     }
+    let space = task::current_space();
     let mut chunk = [0u8; 256];
     let mut done = 0;
     let mut log = serial::lock(); // One message, even from several CPUs at once.

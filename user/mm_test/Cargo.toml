@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: MIT
+
+[package]
+name = "mm_test"
+version = "0.5.0"
+edition = "2021"
+description = "HaisuliOS test program: the memory server (demand paging, mmap, munmap, mprotect, brk)"
+license = "MIT"
+
+[dependencies]
+haisuli-rt = { path = "../rt" }
+
+[lints]
+workspace = true

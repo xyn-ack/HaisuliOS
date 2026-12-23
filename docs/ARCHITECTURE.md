@@ -35,10 +35,11 @@ The architecture's contract (`kernel/arch/mod.rs`):
   call, move the stack pointer, tell user mode from kernel mode), so no generic file names a
   register.
 * `PageTables`, for `Paging`: the shape of the page tables (levels, bits per level, page size,
-  which root entries are user space), the format of an entry, and how an address space gets the
-  kernel's half and becomes a CPU's. `vmm` walks them generically, with `Prot` (user, write,
-  execute) for permissions and an `AddressSpace` for a root, so no generic file knows an entry's
-  bits or what a PML4 is.
+  which root entries are user space), the format of an entry, how an address space gets the
+  kernel's half and becomes a CPU's, and how CPUs forget translations (one CPU's, or every CPU's
+  at once where the hardware broadcasts it, as arm64's does). `vmm` walks them generically, with
+  `Prot` (user, write, execute) for permissions and an `AddressSpace` for a root, so no generic
+  file knows an entry's bits or what a PML4 is.
 * `Processor`, for `Cpu`: setting up a CPU (`init_cpu`: on x86_64 the GDT and TSS, the IDT, the
   local APIC and its timer's calibration, `syscall`), starting the others from the hardware ids
   the platform lists (`start_cpus`), preparing a CPU for a thread (`prepare_thread`: on x86_64
@@ -72,9 +73,9 @@ The platform may use the architecture it is built on, by name (the PC's devices 
 `arch::x86_64`'s port I/O); the architecture does not depend on the platform, except that the
 boot entry speaks the boot loader's protocol (x86_64's takes the Multiboot handshake from
 `platform::pc`). So booting reads, in `main.rs`: the platform's early console, the architecture's
-`init_cpu` (with the platform's delays), the frame allocator from the platform's memory map, the
-platform's interrupt controller, the boot modules, then the architecture's `start_cpus` for the
-platform's `cpus()`. [TODO.md](../TODO.md) has what the arm64 port leaves for later.
+`init_cpu` (with the platform's delays), the frame table from the platform's memory map, the
+platform's interrupt controller, the memory server from the first boot module, handing it the
+rest of the memory, then the architecture's `start_cpus` for the platform's `cpus()`. [TODO.md](../TODO.md) has what the arm64 port leaves for later.
 
 ```
 kernel/            the kernel
@@ -131,32 +132,40 @@ kernel/            the kernel
   sync.rs          Lock: a ticket spinlock that panics on re-entrant use
   irq.rs           forwarding interrupt lines to drivers; every interrupt's dispatch, by
                    source (the tick, a reschedule, a line)
-  pmm.rs           Physical frame allocator (the platform's memory map)
-  vmm.rs           address spaces: a generic page-table walk (map, translate, clone for
-                   task_fork, destroy) and every access to user memory
-  elf.rs           ELF64 loader for user programs
-  program.rs       a program's address space: its image, stack and arguments
+  frames.rs        the frame table: who owns each frame of RAM (the kernel, the memory
+                   server, a page table); the frames taken at boot, the rest handed over
+  vmm.rs           address spaces: a generic page-table walk (map, unmap, protect, list,
+                   take apart, on the memory server's behalf) and every access to user memory
+  tlb.rs           TLB shootdown: making every CPU forget translations that changed
+  memory.rs        the memory server's system calls (vm_map and the others), and their checks
+  elf.rs           ELF64 loader for the memory server itself (it loads every other program)
+  program.rs       the memory server's first address space: its image, stack and arguments
   fs.rs            RAM file system (the unpacked ramdisk), open file descriptions
   task.rs          Tasks and threads, the scheduler of every CPU, task control, upcalls,
-                   mmap, IPC, services
+                   calls forwarded to the memory server, IPC, services
   upcall.rs        an upcall request (the handler to enter; the frame is the architecture's)
   device.rs        devices for user-space drivers: their descriptions, and granting them
   syscall.rs       Syscall dispatcher (the architecture's Linux numbers)
   serial.rs        the kernel debug log (and the console's transmitter), print!/println!
 abi/               syscall numbers (per architecture), errno values, IPC protocols,
                    device descriptions, the 16550's and PL011's registers (kernel + user)
-user/rt/           user runtime: entry point, syscall wrappers, POSIX process calls
-                   (requests to the process server), print!, panics
+user/rt/           user runtime: entry point, syscall wrappers (the memory calls too), POSIX
+                   process calls (requests to the process server), print!, panics
   src/arch/        all of user space's assembly, one file per architecture: the
                    system call, _start, the clone and sigreturn stubs, port I/O
   src/device.rs    a granted device's registers (I/O ports or memory-mapped)
   src/thread.rs    threads: spawn and join, on the kernel's clone and exit
+user/mm/           memory server: the machine's memory, every address space, programs
+  src/frames.rs    the frame allocator (a FrameAllocator: a bitmap so far) and its reserve
+  src/space.rs     an address space's layout: its areas (image, heap, stack, mappings)
+  src/program.rs   ELF files, argument blocks and the initial stack
 user/proc/         process server: POSIX processes and signals
   src/signals.rs   dispositions, default actions, signal sets
 user/console/      console server (/sbin/console)
 user/coreutils/    programs for /bin: echo, true, false, nproc
 user/probe_test/   /bin/probe_test: a test program for what the shell cannot reach
 user/smp_test/     /bin/smp_test: a test program for multiple CPUs and threads
+user/mm_test/      /bin/mm_test: a test program for the memory server
 user/init/         init (pid 1): /etc/motd, then a job control shell
   src/words.rs     command line words: quotes, `$?`, `&`, redirection operators
   src/redirect.rs  applying (and undoing) redirections
@@ -223,19 +232,22 @@ compiler-builtins for `memcpy` and friends instead of defining them itself.
 ## Boot
 
 The boot loader loads the kernel and a list of **boot modules**: only what it
-takes to load programs from the file system. Every module that is an ELF file
-is started as a task, in order: init and the process server get task ids 1
-and 2. The process server adopts the boot tasks as processes under the same
-ids, so init is pid 1. A module that is not an ELF file is the **ramdisk**, a
-ustar archive: the kernel unpacks it into its RAM file system (see *Files*
-below), so `/etc/motd` is an ordinary file that init opens, and the programs
-in `/sbin` and `/bin` are ordinary files too.
+takes to load programs from the file system. The kernel starts the first one,
+the **memory server**, as task 1, and hands it the machine's memory (see
+*Memory*): `[kernel] 29577 frames (115 MiB) for the memory server`. The memory
+server starts the other modules that are ELF files, in order: init and the
+process server, as tasks 2 and 3. The process server adopts them as processes,
+with pids in the order they started, so init is pid 1 and the process server
+pid 2; the memory server is no process. A module that is not an ELF file is
+the **ramdisk**, a ustar archive: the kernel unpacks it into its RAM file
+system (see *Files* below), so `/etc/motd` is an ordinary file that init
+opens, and the programs in `/sbin` and `/bin` are ordinary files too.
 
 On x86_64 the boot loader speaks Multiboot v1, which passes any number of
 modules. On arm64 the kernel is a Linux Image, booted as Linux is: the loader
 (QEMU's `-kernel`) enters it at EL1 with the MMU off and the device tree's
 address in `x0`, and passes one initrd, so the modules travel in it as a ustar
-archive, in order (`build/aarch64/boot.tar`: init, proc, initrd.tar). The boot
+archive, in order (`build/aarch64/boot.tar`: mm, init, proc, initrd.tar). The boot
 code turns on the MMU with the kernel in `TTBR1_EL1` and jumps there; the
 device tree says where the memory, the CPUs, the GIC, the UART and the initrd
 are.
@@ -270,6 +282,9 @@ Boot modules and system servers are *privileged*: they may use `device_grant`,
 `irq_bind`, `svc_register`, `serial_write` and `power_off`. Nothing else is:
 neither copies made with `task_fork` (forked children) nor programs started
 with `execve`.
+
+If the memory server ends, the kernel panics: nobody else knows where any page
+of memory is.
 
 When init exits, the process server powers the machine off.
 
@@ -340,22 +355,98 @@ out in order: a CPU that retakes it in a loop cannot starve the others.
 a fault, `task_exit`, or the exit of its last thread) makes it *dying*: its
 threads that are on no CPU end at once; the others are marked, their CPUs
 interrupted, and they end themselves at their next return to user mode or
-when they block. Its calls fail and its services go at once, but its address
-space and file descriptors are freed only once none of its threads is on a
-CPU any more (a CPU switches to another address space before it lets go of a
-thread's context) and no other task is copying to or from its memory (an IPC
-copy *pins* the task). `execve` ends the other threads of the task the same
-way, and frees the old address space once they are gone.
+when they block. Its calls fail and its services go at once, but its file
+descriptors are freed, and its address space goes back to the memory server,
+only once none of its threads is on a CPU any more (a CPU switches to another
+address space before it lets go of a thread's context) and no other task is
+copying to or from its memory (an IPC copy *pins* the task). `execve` ends the
+other threads of the task the same way, and gives the old address space back
+once they are gone.
 
-## Virtual address space (per task)
+## Memory
 
-User space is the same on every architecture:
+The kernel manages no memory: the **memory server** (`user/mm`) does, and the kernel keeps the
+mechanisms that need the hardware, and the checks that keep memory isolated whatever the server
+asks for.
+
+**Frames.** At boot the kernel records every frame of RAM in its *frame table* (`frames.rs`),
+takes the few it needs itself, one after another (the file system's pool, see *Files*, and the
+memory server's first address space, which it builds from the first boot module), and hands all
+the others to the memory server. It has no frame allocator: the memory server's is its own, a
+`FrameAllocator` (a bitmap that hands out the lowest free frame, so far; another policy, such as
+a buddy allocator, is another implementation, without touching the kernel), and it says what it
+has: `[mm] serving memory: 29577 frames (115 MiB) free, bitmap allocator`. The frame table
+records what each frame is used for: the kernel's own, the memory server's (free, or mapped into
+user space, with a count), or a page table. That is the isolation: user space can only ever map
+the memory server's frames, never the kernel's nor a page table, and the memory server can only
+write its own frames.
+
+**Address spaces.** The memory server builds every address space but its own, from its frames: a
+root frame names one (`vm_space_new`), and the kernel maps frames into it on the server's behalf
+(`vm_map`), taking the page tables it needs from *spare* frames that the server passes along. It
+unmaps pages (`vm_unmap`), changes their protection (`vm_protect`), lists what is mapped
+(`vm_walk`), and takes an address space apart once no task uses it (`vm_space_destroy`), handing
+back the frames that came free. Every kernel access to user memory goes through the page tables,
+under the address space's lock, so a frame is never freed (and reused) while the kernel copies
+to or from it. A task runs in the address space it is started with (`task_spawn`, `task_exec`,
+`task_fork` take one); when nothing uses it any more, the kernel tells the memory server
+(`KMSG_SPACE_FREE`), which takes it apart.
+
+**TLB shootdown.** When pages are unmapped or lose permissions, every CPU that may have cached
+their translations must forget them before the frames can be reused. On arm64 one instruction
+reaches every CPU (`TLBI VMALLE1IS`); on x86_64 the kernel interrupts each CPU that uses the
+address space (the reschedule IPI) and waits until it has invalidated its translations, or moved
+to another address space. A CPU that waits with interrupts disabled (for a lock, for another
+CPU) does what it is asked meanwhile, so two CPUs that shoot down at once never wait for each
+other forever.
+
+**Layout.** User space is `[0x0000_0080_0000_0000, 0x0000_8000_0000_0000)` on every
+architecture, and what goes where in it is the memory server's decision:
 
 ```
-0x0000_0080_0000_0000  program image   (ELF segments: R-X / R-- / RW-)
-0x0000_0100_0000_0000  mmap() region   (RW-, NX unless PROT_EXEC)
-0x0000_7FFF_FFFF_F000  top of stack    (RW-, NX, 32 KiB, grows down)
+0x0000_0080_0000_0000  program image   (ELF segments: R-X / R-- / RW-), then the heap (brk, 1 GiB)
+0x0000_0100_0000_0000  mmap() region   (lowest free first, an unmapped page after each)
+0x0000_7FFF_FF7F_F000  stack           (RW-, NX, 8 MiB, gets memory as it grows down)
+0x0000_7FFF_FFFF_F000  top of stack    (the arguments lie right below)
 ```
+
+The memory server loads every program but itself: it reads the ELF file (from the file system,
+or a boot module), lays out the image, the heap, the stack and the arguments, and fills the
+pages that hold bytes of the file, and the arguments'. `mmap` (private anonymous memory, also at
+a fixed address), `munmap`, `mprotect` and `brk` are system calls with their Linux numbers, which
+the kernel forwards to it as calls that the thread makes: their arguments travel with the call
+(`ipc_args`). `fork` copies the pages of the parent that have memory into a new address space.
+The server is no POSIX process, and its own memory, which the kernel mapped when it started it,
+never faults.
+
+**Demand paging.** A mapping is only a promise: the server records an *area* (where, what it
+allows, what it is), and a page gets memory when it is first touched. The bss, the heap, the
+stack and every `mmap` work that way, so a program may map more than the machine has (1 GiB on a
+machine with 128 MiB, say), and pays only for what it uses. A page fault of user mode (x86's
+`#PF`, arm64's translation, access flag and permission faults) becomes a call that the faulting
+thread makes to the memory server (`abi::mm::OP_FAULT`, with the address and whether it was a
+write or a fetch): the server gives the page a zeroed frame if its area allows the access, and the
+thread makes the access again; otherwise the kernel reports the fault, as before, and the process
+dies of `SIGSEGV`. A fault also gives memory to the pages around it that have none yet (the
+aligned window of 8 pages, within the area: *fault-around*), since memory is mostly touched in
+order and every fault is a round trip through the kernel and the server: a program that fills a
+buffer faults once every 32 KiB, not every 4 KiB. Which pages, when, and how many is the
+server's policy, like the allocator. The stack is an area of 8 MiB that gets memory as it grows; beyond it nothing
+is mapped, so a runaway recursion ends in `SIGSEGV`, not in other memory. A thread that waited
+for its fault to be resolved then looks at what happened meanwhile (an upcall, a stop), as at the
+end of a system call.
+
+The kernel itself never faults on user memory. A system call that reads or writes the caller's
+memory first makes sure its pages are present (`task::user_buffer`), asking the memory server for
+the ones that are not, as a fault would, before it takes any lock; so `read` into a buffer that
+was never touched works, and a buffer that is not mapped (or not writable, for `read`) still
+fails with `EFAULT`. An IPC call's buffer is made present when the client calls, so a server's
+`ipc_read` and `ipc_write` never wait.
+
+**Running out.** The last 256 frames go to system servers (boot modules and the servers the
+process server starts) and to page tables only. A program that touches more memory than there
+is gets its fault refused (`[mm] out of memory: ...`), and dies of `SIGSEGV`; the servers that
+keep the system going, and the ones that take the dead program's memory back, still get theirs.
 
 How the kernel's half gets there is the architecture's business. On x86_64, PML4 entry 0, the
 identity map of the first 1 GiB (supervisor only), is shared by every address space, and user
@@ -364,10 +455,11 @@ address space that starts empty, and the kernel lives in `TTBR1_EL1`: its image 
 of physical memory (devices uncached) from `0xFFFF_0000_0000_0000` on. There are no address
 space ids yet, so every switch of address space flushes the CPU's TLB.
 
-User pages are mapped 4 KiB at a time, so `task_fork` is a deep copy (no COW yet).
-W^X is enforced for the image/stack/mmap (on x86_64 with the NX bit, EFER.NXE on; on arm64
-with UXN, and PXN keeps the kernel from running user pages); the ELF loader refuses segments
-that are both writable and executable.
+User pages are mapped 4 KiB at a time, and `fork` is a copy of every page (no copy-on-write).
+Memory is never writable and executable at once (W^X): the kernel refuses such mappings
+(`-EACCES`) whatever the memory server asks, and the server refuses them in ELF files, `mmap`
+and `mprotect` (on x86_64 with the NX bit, EFER.NXE on; on arm64 with UXN, and PXN keeps the
+kernel from running user pages).
 
 ## Syscall ABI
 
@@ -379,7 +471,8 @@ has its own table, arm64 the generic one, which lacks `open` and `dup2` (only `o
 `dup3`). The runtime makes the calls that both have; x86_64 keeps `open` and `dup2` for a libc.
 The HaisuliOS-native calls (0x1000 and up) are the same everywhere. All numbers and constants
 live in `abi/src/lib.rs`. There are no process calls: `fork`, `exit`, `wait4`, `getpid`, `kill`,
-`sigaction` and the rest are requests to the process server (see *Processes*).
+`sigaction` and the rest are requests to the process server (see *Processes*). The memory calls
+are system calls, which the kernel forwards to the memory server (see *Memory*).
 
 | x86_64 | arm64  | Call                              | Notes                                                   |
 |--------|--------|-----------------------------------|---------------------------------------------------------|
@@ -388,7 +481,10 @@ live in `abi/src/lib.rs`. There are no process calls: `fork`, `exit`, `wait4`, `
 | 2      |        | `open(path,flags,mode)`           | x86_64 only: `openat(AT_FDCWD, ...)`                    |
 | 257    | 56     | `openat(dirfd,path,flags,mode)`   | `O_CREAT`/`EXCL`/`TRUNC`/`APPEND`/`DIRECTORY`; no modes; a relative path starts at `dirfd`, or at the root (`AT_FDCWD`: there is no current directory) |
 | 3      | 57     | `close(fd)`                       |                                                         |
-| 9      | 222    | `mmap(_,len,prot,...)`            | anonymous only; kernel chooses the address              |
+| 9      | 222    | `mmap(addr,len,prot,flags,fd,off)`| the memory server's; private anonymous memory only, also `MAP_FIXED`; never W+X |
+| 10     | 226    | `mprotect(addr,len,prot)`         | the memory server's; never W+X                          |
+| 11     | 215    | `munmap(addr,len)`                | the memory server's                                     |
+| 12     | 214    | `brk(addr)`                       | the memory server's; the heap above the image            |
 | 15     | 139    | `rt_sigreturn()`                  | from an upcall's restorer; restores the saved registers |
 | 24     | 124    | `sched_yield()`                   | lets the other ready threads run                        |
 | 32     | 23     | `dup(fd)`                         | lowest free descriptor; shares the open file description |
@@ -413,41 +509,63 @@ live in `abi/src/lib.rs`. There are no process calls: `fork`, `exit`, `wait4`, `
 | 0x1005 | `ipc_write(client,off,src,len)`   | copy into the client's call buffer (if the call allows) |
 | 0x1006 | `irq_bind(line)`                  | privileged; route an IRQ line to the caller             |
 | 0x1007 | `irq_ack(line)`                   | unmask the line after servicing the device              |
-| 0x1008 | `svc_register(id)`                | privileged; become a well-known service (1 = console, 2 = processes) |
+| 0x1008 | `svc_register(id)`                | privileged; become a well-known service (1 = console, 2 = processes; 3 = memory is the kernel's) |
 | 0x1009 | `svc_lookup(id)`                  | task id of a registered service                         |
 | 0x100A | `debug_log(buf,len)`              | kernel debug log; never blocks (used for panics)        |
 | 0x100D | `svc_wait(id)`                    | `svc_lookup`, but waits until the service registers     |
 | 0x100E | `task_self()`                     | the caller's task id                                    |
 | 0x1010 | `task_exit()`                     | ends the calling task; reported to the task manager     |
-| 0x1011 | `task_fork(thread)`               | task manager; copies the task of a thread blocked in a call to it, with only that thread |
+| 0x1011 | `task_fork(thread,space)`         | task manager; copies the task of a thread blocked in a call to it, with only that thread, into the memory server's copy of its memory |
 | 0x1012 | `task_kill(tid)`                  | task manager; ends a task                               |
 | 0x1013 | `task_stop(tid)`                  | task manager; stops scheduling a task                   |
 | 0x1014 | `task_cont(tid)`                  | task manager; schedules a stopped task again            |
 | 0x1015 | `task_upcall(tid,&[u64;6])`       | task manager; enter a handler on the way to user mode; returns the thread that takes it |
 | 0x1016 | `task_info(tid,buf,len)`          | a `TaskInfo`: running, blocked or stopped; its name     |
 | 0x1017 | `power_off()`                     | privileged                                              |
-| 0x1018 | `task_exec(thread,blk,len,flags)` | task manager; the task of a thread blocked in a call to it runs a program from the file system (its other threads end) |
-| 0x1019 | `task_spawn(blk,len,flags)`       | task manager; a program from the file system in a new task |
+| 0x1018 | `task_exec(thread,image,flags)`   | task manager; the task of a thread blocked in a call to it runs the program that the memory server built (its other threads end) |
+| 0x1019 | `task_spawn(image,flags)`         | task manager, memory server; the program that the memory server built, in a new task |
 | 0x101A | `serial_write(buf,len)`           | privileged; raw bytes out of the serial line, in one piece (the console's output) |
 | 0x101B | `device_info(id,buf,len)`         | a `DeviceInfo`: what the device is, where its registers are, its IRQ line |
 | 0x101C | `device_grant(id)`                | privileged; the device's registers for a driver (see *Devices*) |
+| 0x101D | `ipc_args(client,&[u64;8])`       | the arguments of a received call that the kernel made on a thread's behalf |
+| 0x1020 | `vm_space_new(root)`              | memory server; a new, empty address space, named by its root frame |
+| 0x1021 | `vm_space_destroy(space,out,cap)` | memory server; takes an unused address space apart, lists the frames that came free |
+| 0x1022 | `vm_map(space,addr,frames,n,prot,spares)` | memory server; maps its frames (zeroed, with `VM_ZERO`); page tables from `spares` |
+| 0x1023 | `vm_unmap(space,addr,n,out)`      | memory server; unmaps pages, lists the frames that came free (after the TLB shootdown) |
+| 0x1024 | `vm_protect(space,addr,n,prot)`   | memory server; changes the protection of mapped pages  |
+| 0x1025 | `vm_walk(space,addr,end,out,cap)` | memory server; lists the mapped pages: `[address, frame + VM_* bits]` |
+| 0x1026 | `vm_map_device(space,addr,id,spares)` | memory server; maps the registers of a device granted to the space's task |
+| 0x1027 | `frame_write(frame,off,buf,len)`  | memory server; writes into one of its frames            |
+| 0x1028 | `frame_copy(dst,src)`             | memory server; copies one of its frames into another    |
+| 0x1029 | `mem_ranges(out,cap)`             | memory server; the free frames, as ranges (at boot: all of its memory) |
+| 0x102A | `module_info(index,out)`          | memory server; a boot module's size and name            |
+| 0x102B | `module_read(index,off,buf,len)`  | memory server; a boot module's contents                 |
+| 0x102C | `task_space(tid)`                 | memory server; the address space a task runs in         |
 
 Task ids are the kernel's; pids are the process server's. IPC addresses
 tasks, and any thread of a server may receive its calls; a call is made by a
 thread, and the reply goes to that thread. The *task manager* is whichever task registered as service 2, the
 process server: only it may use the task control calls (`task_fork` to
 `task_upcall`), and the kernel reports to it the tasks that end by
-themselves.
+themselves. The *memory manager* is the task the kernel started first, the
+memory server, registered as service 3 by the kernel itself, for good: only it
+may use the memory calls (`vm_space_new` to `task_space`), and the kernel
+forwards it the memory system calls and hands it the address spaces that
+nothing uses any more.
 
-`ipc_recv` delivers, in order: IRQ notifications `[0, KMSG_IRQ, line, 0]`
-(sender 0 is the kernel and cannot be forged), for the task manager the
+`ipc_recv` delivers, in order: for the memory manager the address spaces that
+nothing uses any more (`[0, KMSG_SPACE_FREE, space, 0]`), IRQ notifications
+`[0, KMSG_IRQ, line, 0]` (sender 0 is the kernel and cannot be forged), for
+the task manager the
 reports of ended tasks (`[0, KMSG_TASK_EXIT, tid, 0]` after `task_exit` or the
 end of its last thread, `[0, KMSG_TASK_FAULT, tid, 0]` after a CPU exception),
 mailbox messages `[task, a, b, task]`, then the oldest pending call
 `[client thread, op, len, client task]`. A server may keep a call pending,
 without replying, for as long as it likes. The console server does this for
 `read` until a full line has been typed, and the process server for `pause`
-and `wait4`. If a server exits, its clients' calls fail with `-EPIPE`.
+and `wait4`. If a server exits, its clients' calls fail with `-EPIPE`. A call
+that the kernel makes on a thread's behalf (a forwarded memory system call)
+has no buffer; its arguments are what `ipc_args` reports.
 
 While a call is pending, the server can only reach the client's buffer
 through `ipc_read` / `ipc_write`, and the kernel limits even that to what the
@@ -469,10 +587,11 @@ sessions, exit statuses and signal state. The user runtime (`user/rt`) turns
 the POSIX calls into `ipc_call`s to it; the protocol, `abi::proc`, passes a
 few `u64` words per request:
 
-* `fork`: the server has the kernel copy the caller's task with only the
-  calling thread (`task_fork`, whose copy returns 0 from the pending call)
-  and records the child, with its parent's process group, session and signal
-  dispositions.
+* `fork`: the server has the memory server copy the caller's memory into a
+  new address space (`abi::mm::OP_FORK`), then the kernel copy the caller's
+  task into it with only the calling thread (`task_fork`, whose copy returns
+  0 from the pending call), and records the child, with its parent's process
+  group, session and signal dispositions.
 * `exit`, a signal's default action, a fault: the server ends the task, with
   all its threads (`task_kill`; a fault has ended it already) and the process
   becomes a **zombie**, which is only a record in the server with its POSIX
@@ -483,10 +602,10 @@ few `u64` words per request:
 * `wait4` and `pause` are answered later: the server keeps the call pending,
   so it never blocks on a client. Several threads of a process may wait at
   once; each gets its own answer.
-* `execve`: the server has the kernel replace the caller's program with one
-  from the file system (`task_exec`; see *Programs*), which also ends the
-  process's other threads, and resets the caught signals to their default
-  action.
+* `execve`: the server has the memory server build the new program's address
+  space, then the kernel make the caller's task run it (`task_exec`; see
+  *Programs*), which also ends the process's other threads, and resets the
+  caught signals to their default action.
 * `getpid`, `getppid`, `setpgid`, `getpgid`, `setsid`, `getsid`, `kill`, the
   terminal's `kill_pgrp` and the listing that `ps` shows are answered from
   the table.
@@ -510,13 +629,14 @@ server itself cannot be signalled (`kill` fails with `EPERM`).
 ## Programs
 
 `execve(path, argv, envp)` runs a program from the file system: a static
-x86_64 ELF executable. The runtime sends the process server an *argument
+ELF executable for the CPU. The runtime sends the process server an *argument
 block* (`abi::exec`: the path, the arguments and the environment, at most
-4 KiB), and the server passes it to the kernel's `task_exec`. The kernel reads
-the file, builds a new address space (the image, a 32 KiB stack and the
-arguments), and only then replaces the task's old one, so a failed `execve`
-returns to the caller: `ENOENT`, `EACCES` for a directory, `ENOEXEC` for a
-file that is not a program, `E2BIG` for too many arguments. The program starts
+4 KiB), and the server passes it to the memory server (`abi::mm::OP_LOAD`),
+which reads the file and builds a new address space (the image, the heap, the
+stack and the arguments); then the kernel's `task_exec` makes the task run
+it, and only then gives the task's old one back, so a failed `execve` returns
+to the caller: `ENOENT`, `EACCES` for a directory, `ENOEXEC` for a file that
+is not a program, `E2BIG` for too many arguments. The program starts
 with the System V initial stack, as on Linux: `argc`, `argv`, `envp` and an
 empty auxiliary vector; the runtime hands them to `main` as `StartInfo::args()`
 and `env()`.
@@ -526,8 +646,9 @@ The process keeps its pid, parent, process group, session, file descriptors
 signal handlers, and with them its upcall, and the kernel-side state of the
 old program: I/O permissions, IRQs, services, messages, and privileges.
 `task_spawn` is the same for a new task; it is how the process server starts
-the system servers, with the `PRIVILEGED` flag, which only a privileged task
-may ask for and which `execve` never passes.
+the system servers, and the memory server the boot modules, with the
+`PRIVILEGED` flag, which only a privileged task may ask for and which
+`execve` never passes.
 
 The shell runs a command that is not built in as a program: the file it
 names if it contains a `/`, or else the file of that name in `/bin` (there is
@@ -548,7 +669,9 @@ haisuli# echo $?
 
 The kernel keeps a small RAM file system, filled at boot from the boot
 ramdisk and writable from then on, like Linux's initramfs: up to 64 files and
-directories, of up to 128 KiB each, in page frames from the frame allocator.
+directories, of up to 128 KiB each, in page frames of its own: a pool of
+8 MiB that the kernel takes at boot, before it hands the rest of the memory to
+the memory server (until the file system moves to user space too).
 Paths are normalised (`//`, `.` and `..`), and there is no current directory,
 so a relative path starts at the root. Files can be created (in an existing
 directory), written, appended to and truncated; there is no `unlink`,
@@ -583,9 +706,11 @@ what each one is (a 16550 or a PL011), where its registers are (I/O ports, or me
 which IRQ line it raises. `device_info` tells anyone; `device_grant` gives a privileged task the
 registers, for as long as its program runs: I/O ports become usable (x86's per-task I/O bitmap,
 loaded into the TSS whenever a thread of the task runs), and memory-mapped registers are mapped
-into the task's address space, uncached (QEMU `virt`'s PL011). Such pages are not memory: the
-kernel never reads or writes them for the task, `task_fork` does not copy them, and they are not
-freed with the address space. Only the devices the machine lists can be granted, and only their
+into the task's address space, uncached (QEMU `virt`'s PL011): the kernel records the grant and
+asks the memory server where (`abi::mm::OP_MAP_DEVICE`), and the server maps them there with
+`vm_map_device`, which the kernel allows only for a device granted to that address space's task.
+Such pages are not memory: the kernel never reads or writes them for the task, `fork` does not
+copy them, and they have no frame to free. Only the devices the machine lists can be granted, and only their
 registers. The runtime's `device` module turns a grant into register access that does not depend
 on where the registers are, so a driver does not depend on the architecture.
 

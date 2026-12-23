@@ -49,6 +49,15 @@
 //! ([`task_exec`]) or a new one ([`task_spawn`]). A task that ends by itself (with
 //! [`end_current`], or when its last thread exits) is reported to it with a kernel notification.
 //!
+//! Nor does the kernel manage memory. The task it starts first, from the first boot module, is
+//! the *memory manager* (the memory server, registered as [`svc::MM`] for good): it has every
+//! free frame of memory, builds the address space of every other task (a task runs in the
+//! address space it is started with, [`task_spawn`], [`task_exec`], [`task_fork`]), and gets it
+//! back once nothing uses it any more (a kernel notification, [`KMSG_SPACE_FREE`]). The kernel
+//! forwards it the memory system calls (`mmap`, ...) as calls that a thread makes: a call the
+//! kernel makes on a thread's behalf ([`forward`]) carries the system call's arguments, which the
+//! server fetches with [`ipc_args`].
+//!
 //! All scheduler state lives in one `Table` behind a [`Lock`]. Functions take it for short,
 //! explicit scopes and always release it before switching context or idling.
 
@@ -61,15 +70,16 @@ use crate::program::{self, Args};
 use crate::sync::{Guard, Lock};
 use crate::upcall::{is_user_address, Upcall};
 use crate::vmm::AddressSpace;
-use crate::{elf, fs, irq, vmm};
+use crate::{elf, fs, irq, tlb, vmm};
 use core::hint::spin_loop;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use haisuli_abi::clone::THREAD_FLAGS;
 use haisuli_abi::errno::*;
-use haisuli_abi::exec::{self, ARG_MAX};
+use haisuli_abi::exec;
 use haisuli_abi::fcntl::{AT_FDCWD, F_DUPFD, F_GETFD, OPEN_MAX};
-use haisuli_abi::{svc, task_state, upcall, TaskInfo, TASK_INFO_LEN};
-use haisuli_abi::{KMSG_IRQ, KMSG_TASK_EXIT, KMSG_TASK_FAULT, PID_KERNEL};
+use haisuli_abi::{ipc_args, svc, task_state, upcall, TaskInfo, TASK_INFO_LEN};
+use haisuli_abi::{ProgramImage, IMAGE_LEN};
+use haisuli_abi::{KMSG_IRQ, KMSG_SPACE_FREE, KMSG_TASK_EXIT, KMSG_TASK_FAULT, PID_KERNEL};
 
 /// Thread slots: every thread of every task. A task's id is its leader's slot + 1.
 pub(crate) const MAX_THREADS: usize = 64;
@@ -89,6 +99,9 @@ const IDLE: usize = usize::MAX;
 const QUANTUM_TICKS: u32 = 2;
 /// Ticks after which an idle CPU looks at the scheduler, even if nobody told it to.
 const IDLE_CHECK_TICKS: u32 = 10;
+/// Address spaces waiting to go back to the memory manager: one per task slot, and more, so
+/// that a task that `execve`s does not wait for room.
+const RELEASED_MAX: usize = 2 * MAX_THREADS;
 
 // Per-CPU hints that let the frequent paths (the tick, the return from an interrupt, an idle
 // CPU waking up) skip the scheduler's lock when they have nothing to do: the lock is shared by
@@ -179,6 +192,13 @@ struct Call {
     result: i64,
     /// Whether an upcall may interrupt the call (a terminal `read`).
     interruptible: bool,
+    /// Whether the kernel made the call on the thread's behalf ([`forward`]), with `args`.
+    forwarded: bool,
+    /// The address space of the caller's task when it called (which [`ipc_args`] reports to
+    /// the memory manager).
+    space: AddressSpace,
+    /// The arguments of a forwarded call (see [`ipc_args`]).
+    args: [u64; 6],
 }
 
 /// A thread: an execution context in a task.
@@ -217,6 +237,9 @@ impl Thread {
             received: false,
             result: 0,
             interruptible: false,
+            forwarded: false,
+            space: AddressSpace::NONE,
+            args: [0; 6],
         },
     };
 
@@ -271,7 +294,8 @@ struct Task {
     /// or [`NO_FD`].
     fds: [u8; FDS],
     space: AddressSpace,
-    mmap_next: u64,
+    /// The devices granted to the task (by id, one bit each), whose registers it may have mapped.
+    devices: u64,
     mbox: [Msg; MBOX_SIZE],
     mb_head: usize,
     mb_len: usize,
@@ -296,7 +320,7 @@ impl Task {
         pins: 0,
         fds: [NO_FD; FDS],
         space: AddressSpace::NONE,
-        mmap_next: vmm::MMAP_BASE,
+        devices: 0,
         mbox: [Msg {
             from: 0,
             a: 0,
@@ -376,6 +400,10 @@ struct Table {
     ended: u64,
     /// Slots of tasks that faulted, not yet reported to the task manager.
     faulted: u64,
+    /// Address spaces that nothing uses any more, not yet reported to the memory manager
+    /// ([`KMSG_SPACE_FREE`]); the first `released_len`.
+    released: [AddressSpace; RELEASED_MAX],
+    released_len: usize,
     /// Whether the CPUs may run threads yet (see [`start`]).
     started: bool,
     /// Where the search for a free slot starts: after the last one taken. Ids are handed out
@@ -466,12 +494,6 @@ impl Table {
         self.next_slot = slot + 1;
     }
 
-    /// Gives up a slot that [`reserve`](Self::reserve) took.
-    fn unreserve(&mut self, slot: usize) {
-        self.threads[slot] = Thread::EMPTY;
-        self.tasks[slot].life = Life::Unused;
-    }
-
     /// The live threads of the task in `slot`.
     fn threads_of(&self, slot: usize) -> impl Iterator<Item = usize> + '_ {
         (0..MAX_THREADS).filter(move |&i| self.threads[i].task == slot && self.threads[i].live())
@@ -543,6 +565,25 @@ impl Table {
         self.manager_slot() == Some(self.my_task())
     }
 
+    /// Slot of the memory manager (the task registered as [`svc::MM`]).
+    fn mm_slot(&self) -> Option<usize> {
+        self.live_slot(self.services[svc::MM as usize])
+    }
+
+    /// Whether the running thread belongs to the memory manager.
+    fn is_memory_manager(&self) -> bool {
+        self.mm_slot() == Some(self.my_task())
+    }
+
+    /// Whether a task runs in `space` (or did, and the memory manager has not heard that it is
+    /// free yet).
+    fn space_in_use(&self, space: AddressSpace) -> bool {
+        self.tasks
+            .iter()
+            .any(|p| p.life != Life::Unused && p.space == space)
+            || self.released[..self.released_len].contains(&space)
+    }
+
     /// The slot of task `tid`, if the running task is the task manager and may control it (any
     /// live task but itself).
     fn controlled_slot(&self, tid: u64) -> Result<usize, i64> {
@@ -551,6 +592,8 @@ impl Table {
         }
         match self.live_slot(tid) {
             Some(slot) if slot == self.my_task() => Err(-EINVAL),
+            // The memory manager is no process: nobody controls it.
+            Some(slot) if Some(slot) == self.mm_slot() => Err(-EPERM),
             Some(slot) => Ok(slot),
             None => Err(-ESRCH),
         }
@@ -643,6 +686,8 @@ static TABLE: Lock<Table> = Lock::new(Table {
     services: [0; svc::MAX as usize],
     ended: 0,
     faulted: 0,
+    released: [AddressSpace::NONE; RELEASED_MAX],
+    released_len: 0,
     started: false,
     next_slot: 0,
 });
@@ -710,33 +755,36 @@ pub(crate) fn cpus_online() -> usize {
 
 // ---- Creating tasks -------------------------------------------------------------
 
-/// Starts every ELF boot module as a privileged task, in module order.
+/// Starts the memory server, the first ELF boot module, as the memory manager: privileged, and
+/// registered as [`svc::MM`] for good. It starts the other boot modules itself.
 ///
-/// The first becomes task 1 (init). A module that is not an ELF file is the
-/// boot ramdisk, a ustar archive: it is unpacked into the file system
-/// ([`fs::init`]). (The process server adopts the boot tasks as processes,
-/// with their task ids as pids.)
-pub(crate) fn spawn_boot_modules() {
+/// A module that is not an ELF file is the boot ramdisk, a ustar archive: it is unpacked into
+/// the file system ([`fs::init`]) first.
+///
+/// # Panics
+///
+/// Panics if there is no ELF module, or it cannot be started: there is no system without it.
+pub(crate) fn start_memory_server() {
     let ramdisk = Board::modules().find(|m| !elf::is_elf(m.data));
     fs::init(ramdisk.map_or(&[][..], |r| r.data));
-    let mut started = 0;
-    for m in Board::modules().filter(|m| elf::is_elf(m.data)) {
-        match spawn(&m) {
-            Ok(tid) => {
-                crate::println!(
-                    "[kernel] started task {} ({}): {} KiB image",
-                    tid,
-                    Name::new(m.name),
-                    m.data.len().div_ceil(1024),
-                );
-                started += 1;
-            }
-            Err((_, why)) => crate::println!(
-                "[kernel] cannot start boot module \"{}\": {}",
+    let Some(m) = Board::modules().find(|m| elf::is_elf(m.data)) else {
+        panic!("no runnable boot modules (boot with the modules listed in the README)");
+    };
+    match spawn(&m) {
+        Ok(tid) => {
+            crate::println!(
+                "[kernel] started task {} ({}): {} KiB image",
+                tid,
                 Name::new(m.name),
-                why
-            ),
+                m.data.len().div_ceil(1024),
+            );
+            table().services[svc::MM as usize] = tid;
         }
+        Err((_, why)) => panic!(
+            "cannot start the memory server, boot module \"{}\": {}",
+            Name::new(m.name),
+            why
+        ),
     }
     if let Some(r) = ramdisk {
         crate::println!(
@@ -744,9 +792,6 @@ pub(crate) fn spawn_boot_modules() {
             Name::new(r.name),
             r.data.len().div_ceil(1024)
         );
-    }
-    if started == 0 {
-        panic!("no runnable boot modules (boot with the modules listed in the README)");
     }
 }
 
@@ -762,24 +807,27 @@ fn spawn(m: &Module) -> Result<u64, program::Error> {
         t.reserve(slot);
         slot
     };
-    match program::load(m.data, &args) {
-        Ok((space, frame)) => {
-            let fds = console_fds();
-            Ok(install(
-                &mut table(),
-                slot,
-                space,
-                &frame,
-                Name::new(args.name()),
-                true,
-                fds,
-            ))
-        }
-        Err(e) => {
-            table().unreserve(slot);
-            Err(e)
-        }
+    let (space, frame) = program::load(m.data, &args)?;
+    let fds = console_fds();
+    Ok(install(
+        &mut table(),
+        slot,
+        space,
+        &frame,
+        Name::new(args.name()),
+        true,
+        fds,
+    ))
+}
+
+/// Boot module `index` (in the order the boot loader lists them), for the memory manager: its
+/// data and name.
+pub(crate) fn boot_module(index: u64) -> Result<(&'static [u8], &'static [u8]), i64> {
+    if !table().is_memory_manager() {
+        return Err(-EPERM);
     }
+    let m = Board::modules().nth(index as usize).ok_or(-ENOENT)?;
+    Ok((m.data, m.name))
 }
 
 /// Descriptors 0, 1 and 2 on the terminal, and nothing else.
@@ -1039,6 +1087,10 @@ fn end_task(t: &mut Table, slot: usize, why: Option<Why>) {
     if !t.tasks[slot].alive() {
         return;
     }
+    if Some(slot) == t.mm_slot() {
+        // Nobody else knows where any page of memory is.
+        panic!("the memory server ended");
+    }
     t.tasks[slot].life = Life::Dying;
     DYING.fetch_add(1, Ordering::Relaxed);
     let id = t.tasks[slot].id;
@@ -1098,17 +1150,20 @@ fn exit_current() -> ! {
 
 /// What [`reap`] leaves for its caller to free outside the lock.
 struct Dead {
-    space: AddressSpace,
     fds: [u8; FDS],
 }
 
-/// Frees what dying tasks held, once nothing uses it any more (see the module documentation).
+/// Frees what dying tasks held, once nothing uses it any more (see the module documentation):
+/// their file descriptors, and their address spaces, which go back to the memory manager.
 ///
 /// Called after every context switch and while idling, and by whatever drops the last use.
 pub(crate) fn reap() {
     while DYING.load(Ordering::Relaxed) != 0 {
         let dead = {
             let mut t = table();
+            if t.released_len == RELEASED_MAX {
+                return; // Until the memory manager has taken the ones before.
+            }
             let Some(slot) = (0..MAX_THREADS).find(|&slot| reapable(&t, slot)) else {
                 return;
             };
@@ -1118,18 +1173,30 @@ pub(crate) fn reap() {
                 }
             }
             let p = &mut t.tasks[slot];
-            let dead = Dead {
-                space: p.space,
-                fds: p.fds,
-            };
+            let dead = Dead { fds: p.fds };
+            let space = p.space;
             *p = Task::EMPTY;
+            release_space(&mut t, space);
             DYING.fetch_sub(1, Ordering::Relaxed);
             dead
         };
         for &ofd in dead.fds.iter().filter(|&&fd| fd != NO_FD) {
             fs::release(ofd as usize);
         }
-        vmm::destroy_user_space(dead.space);
+    }
+}
+
+/// Gives address space `space`, which nothing uses any more, back to the memory manager: it
+/// hears of it with its next `ipc_recv` ([`KMSG_SPACE_FREE`]).
+fn release_space(t: &mut Table, space: AddressSpace) {
+    if space == AddressSpace::NONE {
+        return;
+    }
+    let n = t.released_len;
+    t.released[n] = space;
+    t.released_len += 1;
+    if let Some(mm) = t.mm_slot() {
+        t.wake_receiver(mm);
     }
 }
 
@@ -1219,9 +1286,10 @@ pub(crate) fn gettid() -> i64 {
 /// Stores the caller's CPU in `*cpu` and 0 in `*node` (the `getcpu` system call); null
 /// pointers are skipped.
 pub(crate) fn getcpu(cpu_out: u64, node_out: u64) -> i64 {
-    let (space, cpu) = (current_space(), percpu::index() as u32);
+    // Where it runs now: faulting a page in below may move it elsewhere.
+    let cpu = percpu::index() as u32;
     for (ptr, value) in [(cpu_out, cpu), (node_out, 0)] {
-        if ptr != 0 && !vmm::copy_to_user(space, ptr, &value.to_ne_bytes()) {
+        if ptr != 0 && !copy_out(ptr, &value.to_ne_bytes()) {
             return -EFAULT;
         }
     }
@@ -1237,11 +1305,8 @@ pub(crate) fn sched_getaffinity(pid: u64, len: u64, mask: u64) -> i64 {
     if len < 8 {
         return -EINVAL;
     }
-    let (space, online) = {
-        let t = table();
-        (t.cur().space, t.online_mask())
-    };
-    if !vmm::copy_to_user(space, mask, &online.to_ne_bytes()) {
+    let online = table().online_mask();
+    if !copy_out(mask, &online.to_ne_bytes()) {
         return -EFAULT;
     }
     8
@@ -1397,63 +1462,38 @@ pub(crate) fn fcntl(fd: u64, cmd: u64, arg: u64) -> i64 {
 
 // ---- Task control (the task manager's mechanisms) ------------------------------
 
-/// Creates a copy of the task of thread `client` (the `task_fork` system call).
+/// Creates a copy of the task of thread `client`, in address space `space` (the `task_fork`
+/// system call).
 ///
-/// `client` must be blocked in a call to the caller, the task manager, that it
-/// has received. The copy gets an eager (non-COW) copy of the address space,
-/// one thread with `client`'s registers, whose pending call returns 0, and the file
+/// `client` must be blocked in a call to the caller, the task manager, that it has received.
+/// `space` is the memory manager's copy of the task's memory, which no task uses yet. The copy
+/// gets one thread with `client`'s registers, whose pending call returns 0, and the file
 /// descriptors, which share their open file descriptions. It gets no privileges, I/O
-/// permissions, IRQs, messages or upcalls. Returns the new task's id.
-pub(crate) fn task_fork(client: u64) -> i64 {
-    let (parent, slot, parent_space, fds, name) = {
-        let mut t = table();
-        let cslot = match t.controlled_client(client) {
-            Ok(slot) => slot,
-            Err(e) => return e,
-        };
-        let parent = t.threads[cslot].task;
-        let Some(slot) = t.new_task_slot() else {
-            return -EAGAIN;
-        };
-        t.reserve(slot);
-        let p = &mut t.tasks[parent];
-        // Its memory must outlive the copy, even if the task ends meanwhile; and the copy's
-        // descriptors are referenced now: another thread of the task may close them meanwhile.
-        p.pins += 1;
-        for &ofd in p.fds.iter().filter(|&&fd| fd != NO_FD) {
-            fs::retain(ofd as usize);
-        }
-        (parent, slot, p.space, p.fds, p.name)
+/// permissions, devices, IRQs, messages or upcalls. Returns the new task's id.
+pub(crate) fn task_fork(client: u64, space: u64) -> i64 {
+    let Some(space) = AddressSpace::from_root(space) else {
+        return -EINVAL;
     };
-    let space = vmm::clone_user_space(parent_space);
     let mut t = table();
-    t.tasks[parent].pins -= 1;
-    let failed = match (space, t.controlled_client(client)) {
-        (None, _) => Some(-ENOMEM),
-        (Some(_), Err(e)) => Some(e), // The task ended meanwhile.
-        (Some(_), Ok(_)) => None,
+    let cslot = match t.controlled_client(client) {
+        Ok(slot) => slot,
+        Err(e) => return e,
     };
-    if let Some(e) = failed {
-        t.unreserve(slot);
-        drop(t);
-        for &ofd in fds.iter().filter(|&&fd| fd != NO_FD) {
-            fs::release(ofd as usize);
-        }
-        if let Some(space) = space {
-            vmm::destroy_user_space(space);
-        }
-        reap();
-        return e;
+    if t.space_in_use(space) {
+        return -EBUSY;
     }
-    let (Some(space), Ok(cslot)) = (space, t.controlled_client(client)) else {
-        unreachable!("checked above");
+    let Some(slot) = t.new_task_slot() else {
+        return -EAGAIN;
     };
+    let parent = &t.tasks[t.threads[cslot].task];
+    let (fds, name) = (parent.fds, parent.name);
+    // The copy's descriptors refer to the same descriptions.
+    for &ofd in fds.iter().filter(|&&fd| fd != NO_FD) {
+        fs::retain(ofd as usize);
+    }
     let mut frame = context::user_frame(cslot);
     frame.set_return(0); // The result of the copy's call.
-    let mmap_next = t.tasks[parent].mmap_next;
-    let id = install(&mut t, slot, space, &frame, name, false, fds);
-    t.tasks[slot].mmap_next = mmap_next;
-    id as i64
+    install(&mut t, slot, space, &frame, name, false, fds) as i64
 }
 
 /// Ends task `tid` at once (the `task_kill` system call).
@@ -1516,7 +1556,7 @@ pub(crate) fn task_cont(tid: u64) -> i64 {
 /// kernel picked the thread, to know which thread the handler is waiting for.
 pub(crate) fn task_upcall(tid: u64, request: u64) -> i64 {
     let mut bytes = [0u8; upcall::WORDS * 8];
-    if !vmm::copy_from_user(current_space(), request, &mut bytes) {
+    if !copy_in(request, &mut bytes) {
         return -EFAULT;
     }
     let mut words = [0u64; upcall::WORDS];
@@ -1573,7 +1613,7 @@ pub(crate) fn task_info(tid: u64, buf: u64, len: u64) -> i64 {
     if len < TASK_INFO_LEN as u64 {
         return -EINVAL;
     }
-    let (info, space) = {
+    let info = {
         let t = table();
         let Some(slot) = t.live_slot(tid) else {
             return -ESRCH;
@@ -1595,73 +1635,71 @@ pub(crate) fn task_info(tid: u64, buf: u64, len: u64) -> i64 {
             threads: p.threads as u64,
             name: p.name.0,
         };
-        (info, t.cur().space)
+        info
     };
-    if !vmm::copy_to_user(space, buf, &info.to_bytes()) {
+    if !copy_out(buf, &info.to_bytes()) {
         return -EFAULT;
     }
     0
 }
 
-/// Buffers for reading a program and its arguments into the kernel.
-struct ExecBuffers {
-    block: [u8; ARG_MAX],
-    image: [u8; fs::MAX_FILE],
+/// A program to start, as the memory manager built it (see [`ProgramImage`]).
+struct Image {
+    space: AddressSpace,
+    frame: UserContext,
+    name: Name,
+    privileged: bool,
 }
 
-/// The one set of [`ExecBuffers`]: too big for a kernel stack. Only the task manager uses
-/// them (`task_exec`, `task_spawn`), so they are hardly ever contended.
-static EXEC: Lock<ExecBuffers> = Lock::new(ExecBuffers {
-    block: [0; ARG_MAX],
-    image: [0; fs::MAX_FILE],
-});
-
-/// Reads the caller's argument block at `block[..len]` and the program it names
-/// from the file system, and builds the program's address space.
-///
-/// Returns the address space, the registers to start with and the program's name.
-fn load_program(
-    block: u64,
-    len: u64,
-    flags: u64,
-) -> Result<(AddressSpace, UserContext, Name), i64> {
+/// Reads the [`ProgramImage`] at user address `image`, and `flags` ([`exec::PRIVILEGED`], which
+/// only a privileged caller may give).
+fn read_image(image: u64, flags: u64) -> Result<Image, i64> {
     if flags & !exec::PRIVILEGED != 0 {
         return Err(-EINVAL);
     }
-    if flags & exec::PRIVILEGED != 0 && !current_privileged() {
+    let privileged = flags & exec::PRIVILEGED != 0;
+    if privileged && !current_privileged() {
         return Err(-EPERM);
     }
-    if len > ARG_MAX as u64 {
-        return Err(-E2BIG);
-    }
-    let mut buffers = EXEC.lock();
-    let ExecBuffers { block: args, image } = &mut *buffers;
-    let args = &mut args[..len as usize];
-    if !vmm::copy_from_user(current_space(), block, args) {
+    let mut bytes = [0u8; IMAGE_LEN];
+    if !copy_in(image, &mut bytes) {
         return Err(-EFAULT);
     }
-    let args = Args::parse(args).map_err(|(e, _)| e)?;
-    let size = fs::read_file(args.path(), image)?;
-    let (space, frame) = program::load(&image[..size], &args).map_err(|(e, _)| e)?;
-    Ok((space, frame, Name::new(args.name())))
+    let image = ProgramImage::from_bytes(&bytes);
+    let space = AddressSpace::from_root(image.space).ok_or(-EINVAL)?;
+    if !is_user_address(image.entry) || !is_user_address(image.sp) {
+        return Err(-EINVAL);
+    }
+    let len = image.name.iter().position(|&b| b == 0).unwrap_or(NAME_LEN);
+    Ok(Image {
+        space,
+        frame: UserContext::new_program(image.entry, image.sp),
+        name: Name::new(&image.name[..len]),
+        privileged,
+    })
 }
 
-/// Makes the task of thread `client` run a program from the file system (the `task_exec`
-/// system call).
+/// Makes the task of thread `client` run the program in the [`ProgramImage`] at `image` (the
+/// `task_exec` system call).
 ///
-/// `client` must be blocked in a call to the caller, the task manager, that it has
-/// received; the call is abandoned. The program replaces the task's address
-/// space, and the task's other threads end. The task keeps its id and its file descriptors;
-/// it loses its privileges (unless `flags` has [`exec::PRIVILEGED`]), granted devices, IRQs,
-/// services, messages and upcalls, and the calls it was serving fail. On error
-/// the task is left as it was.
-pub(crate) fn task_exec(client: u64, block: u64, len: u64, flags: u64) -> i64 {
+/// `client` must be blocked in a call to the caller, the task manager, that it has received;
+/// the call is abandoned. The program's address space, which the memory manager built and no
+/// task uses yet, replaces the task's, which goes back to the memory manager; the task's other
+/// threads end. The task keeps its id and its file descriptors; it loses its privileges (unless
+/// `flags` has [`exec::PRIVILEGED`]), granted devices, IRQs, services, messages and upcalls, and
+/// the calls it was serving fail. On error the task is left as it was.
+pub(crate) fn task_exec(client: u64, image: u64, flags: u64) -> i64 {
     let mut cslot = match table().controlled_client(client) {
         Ok(slot) => slot,
         Err(e) => return e,
     };
-    let (space, frame, name) = match load_program(block, len, flags) {
-        Ok(loaded) => loaded,
+    let Image {
+        space,
+        frame,
+        name,
+        privileged,
+    } = match read_image(image, flags) {
+        Ok(image) => image,
         Err(e) => return e,
     };
     let (slot, old_space, old_threads) = loop {
@@ -1672,20 +1710,20 @@ pub(crate) fn task_exec(client: u64, block: u64, len: u64, flags: u64) -> i64 {
         // blocked in the received call cannot have gone back onto a CPU, and one that is not
         // any more abandons the exec.
         while context::on_cpu(cslot) {
+            tlb::poll();
             spin_loop();
         }
         let mut t = table();
         cslot = match t.controlled_client(client) {
             Ok(slot) => slot,
-            Err(e) => {
-                // The task ended meanwhile.
-                drop(t);
-                vmm::destroy_user_space(space);
-                return e;
-            }
+            // The task ended meanwhile: the new address space stays the memory manager's.
+            Err(e) => return e,
         };
         if context::on_cpu(cslot) {
             continue;
+        }
+        if t.space_in_use(space) {
+            return -EBUSY;
         }
         let slot = t.threads[cslot].task;
         let me = percpu::index();
@@ -1725,7 +1763,7 @@ pub(crate) fn task_exec(client: u64, block: u64, len: u64, flags: u64) -> i64 {
             stopped: p.stopped,
             space,
             name,
-            privileged: flags & exec::PRIVILEGED != 0,
+            privileged,
             fds: p.fds,
             ..Task::EMPTY
         };
@@ -1746,6 +1784,7 @@ pub(crate) fn task_exec(client: u64, block: u64, len: u64, flags: u64) -> i64 {
                 break;
             }
         }
+        tlb::poll();
         spin_loop();
     }
     {
@@ -1754,47 +1793,50 @@ pub(crate) fn task_exec(client: u64, block: u64, len: u64, flags: u64) -> i64 {
             t.threads[i].held = false;
         }
         t.tasks[slot].pins -= 1;
+        release_space(&mut t, old_space);
     }
-    vmm::destroy_user_space(old_space);
     reap();
     0
 }
 
-/// Starts a program from the file system in a new task (the `task_spawn`
-/// system call); task manager only.
+/// Starts the program in the [`ProgramImage`] at `image` in a new task (the `task_spawn` system
+/// call); task manager and memory manager only.
 ///
-/// The task's standard input, output and error are the terminal. It is
-/// privileged if `flags` has [`exec::PRIVILEGED`] (which the caller must be).
-/// Returns its id.
-pub(crate) fn task_spawn(block: u64, len: u64, flags: u64) -> i64 {
-    let slot = {
-        let mut t = table();
-        if !t.is_manager() {
-            return -EPERM;
-        }
-        let Some(slot) = t.new_task_slot() else {
-            return -EAGAIN;
-        };
-        t.reserve(slot);
-        slot
-    };
-    let (space, frame, name) = match load_program(block, len, flags) {
-        Ok(loaded) => loaded,
-        Err(e) => {
-            table().unreserve(slot);
-            return e;
-        }
-    };
-    let privileged = flags & exec::PRIVILEGED != 0;
-    install(
-        &mut table(),
-        slot,
+/// The task's standard input, output and error are the terminal. It is privileged if `flags`
+/// has [`exec::PRIVILEGED`] (which the caller must be). Returns its id.
+pub(crate) fn task_spawn(image: u64, flags: u64) -> i64 {
+    let Image {
         space,
-        &frame,
+        frame,
         name,
         privileged,
-        console_fds(),
-    ) as i64
+    } = match read_image(image, flags) {
+        Ok(image) => image,
+        Err(e) => return e,
+    };
+    let mut t = table();
+    if !t.is_manager() && !t.is_memory_manager() {
+        return -EPERM;
+    }
+    if t.space_in_use(space) {
+        return -EBUSY;
+    }
+    let Some(slot) = t.new_task_slot() else {
+        return -EAGAIN;
+    };
+    install(&mut t, slot, space, &frame, name, privileged, console_fds()) as i64
+}
+
+/// The address space of task `tid` (the `task_space` system call); memory manager only.
+pub(crate) fn task_space(tid: u64) -> i64 {
+    let t = table();
+    if !t.is_memory_manager() {
+        return -EPERM;
+    }
+    match t.live_slot(tid) {
+        Some(slot) => t.tasks[slot].space.root() as i64,
+        None => -ESRCH,
+    }
 }
 
 /// Powers the machine off (the `power_off` system call); privileged tasks only.
@@ -1888,9 +1930,9 @@ pub(crate) fn return_to_user(f: &mut UserContext, nr: Option<u64>) {
         }
     }
     let frame = Frame::new(&up, f);
-    // `copy_to_user` only accepts mapped, writable user memory.
+    // Only mapped, writable user memory: the stack may have to grow for it.
     match Frame::address(f.sp()) {
-        Some(addr) if vmm::copy_to_user(current_space(), addr, frame.as_bytes()) => {
+        Some(addr) if copy_out(addr, frame.as_bytes()) => {
             Frame::enter_handler(f, &up, addr);
         }
         _ => end_current(Why::Fault),
@@ -1906,51 +1948,135 @@ pub(crate) fn return_to_user(f: &mut UserContext, nr: Option<u64>) {
 /// would resume at a kernel address, is a fault.
 pub(crate) fn rt_sigreturn(f: &mut UserContext) -> i64 {
     let mut saved = SavedContext::empty();
-    if vmm::copy_from_user(current_space(), f.sp(), saved.as_mut_bytes()) && saved.restore(f) {
+    if copy_in(f.sp(), saved.as_mut_bytes()) && saved.restore(f) {
         f.returned()
     } else {
         end_current(Why::Fault)
     }
 }
 
-/// Anonymous private mapping (addr hint ignored; kernel picks the address).
-pub(crate) fn mmap(len: u64, prot: u64) -> i64 {
-    if len == 0 || len > (64 << 20) {
-        return -EINVAL;
+// ---- The memory manager ----------------------------------------------------------------------
+
+/// Makes the memory manager's operation `op` with `args` on the running thread's behalf (a
+/// memory system call, the mapping of a device's registers, a page fault), as a call that the
+/// thread makes ([`ipc_args`] has `args`); the thread waits for the reply, which is the result.
+///
+/// `-ENOSYS` before there is a memory manager, and `-EDEADLK` from the memory manager itself.
+pub(crate) fn forward(op: u64, args: [u64; 6]) -> i64 {
+    let mm = table().services[svc::MM as usize];
+    if mm == 0 {
+        return -ENOSYS;
     }
-    let pages = len.div_ceil(4096);
-    // Take the range first: another thread of the task may map memory at the same time.
-    let (space, base) = {
-        let mut t = table();
-        let p = t.cur_mut();
-        let base = p.mmap_next;
-        p.mmap_next = base + (pages + 1) * 4096; // Leave a guard page.
-        (p.space, base)
-    };
-    if vmm::map_init(space, base, pages * 4096, &[], vmm::user_prot(prot)).is_err() {
-        return -ENOMEM;
-    }
-    base as i64
+    call(mm, op, 0, 0, Access::ReadOnly, false, Some(args))
 }
 
-/// Maps the memory-mapped registers at physical `regs..regs + len` (page aligned), of a device
-/// granted to it (see [`crate::device`]), into the running, privileged task's mmap region, and
-/// returns their address there.
-pub(crate) fn map_device(regs: u64, len: u64) -> Result<u64, i64> {
-    let pages = len.div_ceil(4096);
-    // Take the range first, as `mmap` does.
-    let (space, base) = {
+/// Returns to user mode after a page fault that the memory manager resolved ([`page_fault`]), with
+/// the user registers `f`: the thread makes the access again.
+///
+/// It is the end of an interrupt, but one in which the thread waited, as in a system call: what
+/// happened meanwhile (an upcall, a stop) must be looked at.
+pub(crate) fn fault_return(f: &mut UserContext) {
+    ATTENTION[percpu::index()].store(true, Ordering::Release);
+    return_to_user(f, None);
+}
+
+/// Asks the memory manager to resolve a page fault of the running thread at `addr` (`access`
+/// has the `FAULT_*` bits of [`haisuli_abi::mm`]), as a call the thread makes; returns whether it
+/// did, and the thread may make the access again (see [`fault_return`]). Otherwise the fault is
+/// fatal.
+///
+/// The memory manager's own memory never faults: its faults are fatal.
+pub(crate) fn page_fault(addr: u64, access: u64) -> bool {
+    !current_is_memory_manager()
+        && forward(haisuli_abi::mm::OP_FAULT, [addr, access, 0, 0, 0, 0]) == 0
+}
+
+/// Makes the pages of `[ptr, ptr + len)` of the running task's memory present (and writable, if
+/// `write`), asking the memory manager for the ones that are not, as a page fault would; returns
+/// whether they are now.
+///
+/// The kernel itself never faults on user memory: a system call calls this before it touches a
+/// buffer, without any lock held (it may wait for the memory manager). A page may still go
+/// before the copy (another thread may unmap it): then the copy fails with `-EFAULT`.
+pub(crate) fn user_buffer(ptr: u64, len: u64, write: bool) -> bool {
+    let Some(end) = ptr.checked_add(len) else {
+        return false;
+    };
+    let space = current_space();
+    let access = if write {
+        haisuli_abi::mm::FAULT_WRITE
+    } else {
+        0
+    };
+    let mut from = ptr;
+    let mut faulted = None;
+    loop {
+        match vmm::first_missing(space, from, end - from, write) {
+            Ok(None) => return true,
+            Err(()) => return false,
+            // Once per page: if the memory manager said yes, and it is still missing, no.
+            Ok(Some(page)) if faulted == Some(page) => return false,
+            Ok(Some(page)) => {
+                if !page_fault(page, access) {
+                    return false;
+                }
+                faulted = Some(page);
+                from = page.max(ptr);
+            }
+        }
+    }
+}
+
+/// Copies `data` to the running task's memory at `dst`, with its pages faulted in first (see
+/// [`user_buffer`]); `false` if it cannot.
+pub(crate) fn copy_out(dst: u64, data: &[u8]) -> bool {
+    user_buffer(dst, data.len() as u64, true) && vmm::copy_to_user(current_space(), dst, data)
+}
+
+/// Fills `buf` from the running task's memory at `src`, with its pages faulted in first (see
+/// [`user_buffer`]); `false` if it cannot.
+pub(crate) fn copy_in(src: u64, buf: &mut [u8]) -> bool {
+    user_buffer(src, buf.len() as u64, false) && vmm::copy_from_user(current_space(), src, buf)
+}
+
+/// Grants the running, privileged task device `id`, whose registers are memory-mapped at
+/// physical `regs..regs + len` (see [`crate::device`]): the memory manager maps them into its
+/// address space, where it likes. Returns their address.
+pub(crate) fn grant_device_memory(id: u64, regs: u64, len: u64) -> i64 {
+    if id >= 64 {
+        return -ENODEV;
+    }
+    {
         let mut t = table();
         let p = t.cur_mut();
         if !p.privileged {
-            return Err(-EPERM);
+            return -EPERM;
         }
-        let base = p.mmap_next;
-        p.mmap_next = base + (pages + 1) * 4096; // Leave a guard page.
-        (p.space, base)
-    };
-    vmm::map_device(space, base, regs, pages).map_err(|()| -ENOMEM)?;
-    Ok(base)
+        p.devices |= 1 << id;
+    }
+    forward(haisuli_abi::mm::OP_MAP_DEVICE, [id, regs, len, 0, 0, 0])
+}
+
+/// Whether device `id` is granted to the task that runs in `space` (whose registers the memory
+/// manager may map there).
+pub(crate) fn device_granted(space: AddressSpace, id: u64) -> bool {
+    id < 64
+        && table()
+            .tasks
+            .iter()
+            .any(|p| p.alive() && p.space == space && p.devices & (1 << id) != 0)
+}
+
+/// Whether the running thread belongs to the memory manager: the only task that may make the
+/// memory calls (see [`crate::memory`]).
+pub(crate) fn current_is_memory_manager() -> bool {
+    table().is_memory_manager()
+}
+
+/// Whether `space` is free for the memory manager to take apart: no task runs in it (any more),
+/// and the memory manager has heard that it is free.
+pub(crate) fn space_unused(space: AddressSpace) -> bool {
+    !table().space_in_use(space)
 }
 
 /// Lets the running, privileged task use the I/O ports `ports`, of a device granted to it (see
@@ -2006,13 +2132,13 @@ const RECV_LEN: usize = 4 * 8;
 
 /// Waits for the next message and writes `[sender, word0, word1, task]` to `out`.
 ///
-/// Delivers, in order of priority: IRQ notifications `[0, KMSG_IRQ, line, 0]`,
+/// Delivers, in order of priority: for the memory manager the address spaces that nothing uses
+/// any more (`[0, KMSG_SPACE_FREE, space, 0]`), IRQ notifications `[0, KMSG_IRQ, line, 0]`,
 /// for the task manager the reports of ended tasks (`[0, KMSG_TASK_EXIT, tid, 0]`
 /// and `[0, KMSG_TASK_FAULT, tid, 0]`), mailbox messages `[task, a, b, task]`, then the oldest
 /// pending call `[client thread, op, len, client task]`.
 pub(crate) fn ipc_recv(out: u64) -> i64 {
-    let space = current_space();
-    if !vmm::user_range_ok(space, out, RECV_LEN as u64, true) {
+    if !user_buffer(out, RECV_LEN as u64, true) {
         return -EFAULT;
     }
     loop {
@@ -2032,8 +2158,7 @@ pub(crate) fn ipc_recv(out: u64) -> i64 {
         for (chunk, word) in bytes.as_chunks_mut::<8>().0.iter_mut().zip(msg) {
             *chunk = word.to_ne_bytes();
         }
-        vmm::copy_to_user(space, out, &bytes);
-        return 0;
+        return if copy_out(out, &bytes) { 0 } else { -EFAULT };
     }
 }
 
@@ -2041,6 +2166,11 @@ pub(crate) fn ipc_recv(out: u64) -> i64 {
 fn next_message(t: &mut Table) -> Option<[u64; 4]> {
     let my = t.my_task();
     let is_manager = t.manager_slot() == Some(my);
+    if t.mm_slot() == Some(my) && t.released_len > 0 {
+        t.released_len -= 1;
+        let space = t.released[t.released_len];
+        return Some([PID_KERNEL, KMSG_SPACE_FREE, space.root(), PID_KERNEL]);
+    }
     let me = &mut t.tasks[my];
     if me.irq_pending != 0 {
         let line = me.irq_pending.trailing_zeros() as u64;
@@ -2095,6 +2225,24 @@ pub(crate) fn ipc_call(
     access: Access,
     interruptible: bool,
 ) -> i64 {
+    call(dest, op, buf, len, access, interruptible, None)
+}
+
+/// [`ipc_call`], or, with `forwarded` arguments, a call that the kernel makes on the thread's
+/// behalf ([`forward`]).
+fn call(
+    dest: u64,
+    op: u64,
+    buf: u64,
+    len: u64,
+    access: Access,
+    interruptible: bool,
+    forwarded: Option<[u64; 6]>,
+) -> i64 {
+    // The buffer's pages present: the server reaches it while the caller waits.
+    if !user_buffer(buf, len, access != Access::ReadOnly) {
+        return -EFAULT;
+    }
     let me = {
         let mut t = table();
         let me = t.me();
@@ -2107,11 +2255,9 @@ pub(crate) fn ipc_call(
         if server == t.my_task() {
             return -EDEADLK;
         }
-        if !vmm::user_range_ok(t.cur().space, buf, len, false) {
-            return -EFAULT;
-        }
         t.call_seq += 1;
         let seq = t.call_seq;
+        let space = t.cur().space;
         let th = &mut t.threads[me];
         th.call = Call {
             server: dest,
@@ -2123,6 +2269,9 @@ pub(crate) fn ipc_call(
             received: false,
             result: 0,
             interruptible,
+            forwarded: forwarded.is_some(),
+            space,
+            args: forwarded.unwrap_or_default(),
         };
         th.state = State::BlockedCall;
         t.wake_receiver_here(server); // This CPU runs it next, unless another one is faster.
@@ -2145,6 +2294,39 @@ pub(crate) fn ipc_reply(client: u64, status: u64) -> i64 {
     }
 }
 
+/// Writes the arguments of thread `client`'s call, which the caller has received, to `out`
+/// (the `ipc_args` system call; see [`haisuli_abi::ipc_args`]).
+///
+/// Only the memory manager learns the address space of the caller's task.
+pub(crate) fn ipc_args(client: u64, out: u64) -> i64 {
+    let words = {
+        let t = table();
+        let slot = match t.received_call(client) {
+            Ok(slot) => slot,
+            Err(e) => return e,
+        };
+        let call = &t.threads[slot].call;
+        let mut words = [0u64; ipc_args::WORDS];
+        if call.forwarded {
+            words[0] = ipc_args::FORWARDED;
+        }
+        if t.is_memory_manager() {
+            words[1] = call.space.root();
+        }
+        words[2..].copy_from_slice(&call.args);
+        words
+    };
+    let mut bytes = [0u8; ipc_args::WORDS * 8];
+    for (chunk, word) in bytes.as_chunks_mut::<8>().0.iter_mut().zip(words) {
+        *chunk = word.to_ne_bytes();
+    }
+    if copy_out(out, &bytes) {
+        0
+    } else {
+        -EFAULT
+    }
+}
+
 /// Copies between the caller's `local[..len]` and thread `client`'s call buffer at `offset`.
 ///
 /// This implements the `ipc_read` and `ipc_write` system calls. It copies at
@@ -2152,6 +2334,10 @@ pub(crate) fn ipc_reply(client: u64, status: u64) -> i64 {
 /// copied, or `-EACCES` if the call's [`Access`] does not allow this
 /// direction. The client's task is *pinned* meanwhile: its memory stays, even if it ends.
 pub(crate) fn ipc_transfer(client: u64, offset: u64, local: u64, len: u64, to_client: bool) -> i64 {
+    // The caller's own buffer present; the client's was made present when it called.
+    if !user_buffer(local, len, !to_client) {
+        return -EFAULT;
+    }
     let (call, task, client_space, my_space) = {
         let mut t = table();
         let slot = match t.received_call(client) {
@@ -2195,7 +2381,8 @@ pub(crate) fn svc_register(id: u64) -> i64 {
         return -EINVAL;
     }
     let mut t = table();
-    if !t.cur().privileged {
+    // The kernel registers the memory manager, for good.
+    if !t.cur().privileged || id == svc::MM {
         return -EPERM;
     }
     let me = t.cur().id;

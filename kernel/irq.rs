@@ -22,7 +22,7 @@
 
 use crate::arch::{Cpu, CpuInterrupts, Interrupt, UserContext, UserRegs};
 use crate::platform::{Board, InterruptController};
-use crate::{clock, task};
+use crate::{clock, task, tlb};
 use core::sync::atomic::{AtomicU64, Ordering};
 use haisuli_abi::errno::{EBUSY, EINVAL, EPERM};
 
@@ -45,6 +45,8 @@ pub(crate) fn init_cpu() {
 /// Handles an interrupt from `source`, with interrupts disabled; `f` holds the interrupted
 /// registers. Called by the architecture's interrupt entry.
 pub(crate) fn dispatch(source: Interrupt, f: &mut UserContext) {
+    // Another CPU may have asked this one to forget translations (with the reschedule IPI).
+    tlb::poll();
     match source {
         Interrupt::Line(line) => line_interrupt(line),
         Interrupt::Tick => {

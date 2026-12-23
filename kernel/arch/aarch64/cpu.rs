@@ -70,6 +70,42 @@ pub(crate) fn user_root() -> u64 {
     v
 }
 
+/// Makes the page-table writes so far visible to the table walkers of every CPU (of the inner
+/// shareable domain).
+pub(crate) fn sync_tables() {
+    // SAFETY: A barrier: no memory or register changes.
+    unsafe { asm!("dsb ishst", options(nostack, preserves_flags)) };
+}
+
+/// Makes this CPU forget every translation of EL0 and EL1 (the kernel's are found again).
+pub(crate) fn invalidate_local() {
+    // SAFETY: Forgetting translations changes no mapping: the tables are walked again.
+    unsafe {
+        asm!(
+            "dsb ishst",
+            "tlbi vmalle1",
+            "dsb nsh",
+            "isb",
+            options(nostack, preserves_flags),
+        )
+    };
+}
+
+/// Makes every CPU (of the inner shareable domain) forget every translation of EL0 and EL1,
+/// and waits until they have.
+pub(crate) fn invalidate_everywhere() {
+    // SAFETY: As for `invalidate_local`; the broadcast and its `dsb ish` wait for every CPU.
+    unsafe {
+        asm!(
+            "dsb ishst",
+            "tlbi vmalle1is",
+            "dsb ish",
+            "isb",
+            options(nostack, preserves_flags),
+        )
+    };
+}
+
 /// Makes `root` the root of the user half of the address space (TTBR0_EL1), and forgets the
 /// translations of the old one.
 ///

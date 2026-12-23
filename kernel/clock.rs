@@ -7,7 +7,7 @@
 //! the boot CPU first idles, with the system about to run its first task.
 
 use crate::arch::{percpu, Cpu, CpuInterrupts};
-use crate::{task, vmm};
+use crate::task;
 use core::sync::atomic::{AtomicU64, Ordering};
 use haisuli_abi::errno::{EFAULT, EINVAL};
 use haisuli_abi::time::{CLOCK_MONOTONIC, NSEC_PER_SEC, TIMESPEC_LEN};
@@ -37,7 +37,7 @@ pub(crate) fn clock_gettime(clock: u64, out: u64) -> i64 {
     let mut timespec = [0u8; TIMESPEC_LEN];
     timespec[..8].copy_from_slice(&(ns / NSEC_PER_SEC).to_ne_bytes());
     timespec[8..].copy_from_slice(&(ns % NSEC_PER_SEC).to_ne_bytes());
-    if vmm::copy_to_user(task::current_space(), out, &timespec) {
+    if task::copy_out(out, &timespec) {
         0
     } else {
         -EFAULT

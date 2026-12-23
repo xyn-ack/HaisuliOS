@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: MIT
 
-//! Programs.
+//! The memory server's program.
 //!
-//! Builds the address space that starts a program: its image, its stack and its arguments.
+//! Builds the address space that the memory server starts in: its image, its stack and its
+//! arguments, with frames that the kernel takes at boot. The memory server builds every other
+//! program's address space itself, the same way (see `user/mm`), so the kernel does this once.
 //!
-//! Every task starts this way: the boot modules, the programs that the task manager starts from
-//! the file system (`task_spawn`) and the ones a task switches to (`task_exec`). The arguments
-//! come in an *argument block* ([`haisuli_abi::exec`]); the program finds them on its stack in the
-//! System V x86_64 layout, as on Linux, so a libc ported later finds them where it expects them.
+//! The arguments come in an *argument block* ([`haisuli_abi::exec`]); the program finds them on
+//! its stack in the System V layout, as on Linux.
 
 use crate::arch::{UserContext, UserRegs};
 use crate::elf;
@@ -15,9 +15,10 @@ use crate::vmm::{self, AddressSpace};
 use haisuli_abi::errno::{E2BIG, EINVAL, ENOENT, ENOEXEC, ENOMEM};
 use haisuli_abi::exec::{HEADER, STRINGS_MAX};
 use haisuli_abi::mman::{PROT_READ, PROT_WRITE};
+use haisuli_abi::USER_STACK_TOP;
 
-/// Pages of a program's stack.
-const STACK_PAGES: u64 = 8;
+/// Pages of the memory server's stack, all mapped from the start: its memory never faults.
+const STACK_PAGES: u64 = 16;
 const PAGE_SIZE: u64 = 4096;
 /// `AT_NULL`: the type of the auxiliary vector's last entry.
 const AT_NULL: u64 = 0;
@@ -70,44 +71,33 @@ impl<'a> Args<'a> {
         })
     }
 
-    /// The path of the program.
-    pub(crate) fn path(&self) -> &'a [u8] {
-        self.path
-    }
-
     /// The program's name: the last component of its path.
     pub(crate) fn name(&self) -> &'a [u8] {
         self.path.rsplit(|&b| b == b'/').next().unwrap_or(self.path)
     }
 }
 
-/// Builds a new address space running `image` with `args`.
+/// Builds the address space of the memory server from its ELF `image`, with `args`, at boot.
 ///
-/// Returns its page tables and the registers to enter user mode with. Nothing
-/// is left behind on error.
+/// Returns its page tables and the registers to enter user mode with. On error, what was taken
+/// stays taken: the system cannot run without it anyway.
 pub(crate) fn load(image: &[u8], args: &Args<'_>) -> Result<(AddressSpace, UserContext), Error> {
-    let space = vmm::new_address_space().ok_or((-ENOMEM, "out of memory"))?;
-    let setup = || -> Result<UserContext, Error> {
-        let entry = elf::load(space, image).map_err(|why| (-ENOEXEC, why))?;
-        let stack = STACK_PAGES * PAGE_SIZE;
-        let flags = vmm::user_prot(PROT_READ | PROT_WRITE);
-        vmm::map_init(space, vmm::USER_STACK_TOP - stack, stack, &[], flags)
-            .map_err(|_| (-ENOMEM, "out of memory"))?;
-        Ok(UserContext::new_program(entry, push_args(space, args)?))
-    };
-    match setup() {
-        Ok(frame) => Ok((space, frame)),
-        Err(e) => {
-            vmm::destroy_user_space(space);
-            Err(e)
-        }
-    }
+    let space = vmm::boot_space().ok_or((-ENOMEM, "out of memory"))?;
+    let entry = elf::load(space, image).map_err(|why| (-ENOEXEC, why))?;
+    let stack = STACK_PAGES * PAGE_SIZE;
+    let flags = vmm::user_prot(PROT_READ | PROT_WRITE);
+    vmm::boot_map(space, USER_STACK_TOP - stack, stack, &[], flags)
+        .map_err(|_| (-ENOMEM, "out of memory"))?;
+    Ok((
+        space,
+        UserContext::new_program(entry, push_args(space, args)?),
+    ))
 }
 
 /// Writes the initial stack (see [`haisuli_abi::exec`]) and returns the stack pointer.
 fn push_args(space: AddressSpace, args: &Args<'_>) -> Result<u64, Error> {
     const NO_ROOM: Error = (-E2BIG, "arguments do not fit on the stack");
-    let top = vmm::USER_STACK_TOP;
+    let top = USER_STACK_TOP;
     let strings = (top - args.strings.len() as u64) & !7;
     let words = FIXED_WORDS + args.argc + args.envc;
     // 16-byte aligned, as the ABI wants the stack pointer at the entry point.

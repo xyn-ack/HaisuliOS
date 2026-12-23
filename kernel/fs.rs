@@ -6,7 +6,8 @@
 //!
 //! At boot the boot ramdisk (a ustar archive) is unpacked into a small RAM file system, which is
 //! then writable, like Linux's initramfs: a table of nodes, files and directories named by their
-//! full normalised paths, whose contents live in page frames from the frame allocator. A path is
+//! full normalised paths, whose contents live in page frames of its own: a pool of frames that the
+//! kernel takes at boot, before it hands the rest of the memory to the memory server. A path is
 //! also a directory when some node lies below it, as in a tar archive, so directories need no node
 //! of their own until they are opened. A file can be created in any directory; there is no way to
 //! remove one yet.
@@ -22,9 +23,9 @@
 //! unless it is relative to an open directory (`openat`).
 
 use crate::arch::phys;
+use crate::frames::{self, Use};
 use crate::sync::Lock;
-use crate::vmm::AddressSpace;
-use crate::{pmm, vmm};
+use crate::vmm::{self, AddressSpace};
 use haisuli_abi::errno::*;
 use haisuli_abi::fcntl::*;
 
@@ -35,8 +36,8 @@ const FILE_PAGES: usize = 32;
 const PAGE_SIZE: u64 = 4096;
 /// Most bytes in one file.
 const MAX_FILE_SIZE: u64 = FILE_PAGES as u64 * PAGE_SIZE;
-/// Most bytes in one file, as a buffer size (see [`read_file`]).
-pub(crate) const MAX_FILE: usize = MAX_FILE_SIZE as usize;
+/// Frames for the contents of files: enough for every node to be a file of the largest size.
+const POOL_FRAMES: usize = MAX_NODES * FILE_PAGES;
 /// Most open file descriptions in the system, including [`CONSOLE`].
 const MAX_OPEN: usize = 64;
 /// Bytes copied between user memory and a file at a time.
@@ -178,8 +179,8 @@ impl Node {
         }
     }
 
-    /// Writes `src` into the file at `off`, growing it as needed.
-    fn write_at(&mut self, off: u64, src: &[u8]) -> Result<(), i64> {
+    /// Writes `src` into the file at `off`, growing it as needed with frames from `pool`.
+    fn write_at(&mut self, off: u64, src: &[u8], pool: &mut Pool) -> Result<(), i64> {
         let end = off + src.len() as u64;
         if end > MAX_FILE_SIZE {
             return Err(-EFBIG);
@@ -190,7 +191,7 @@ impl Node {
             let (page, in_page) = ((at / PAGE_SIZE) as usize, at % PAGE_SIZE);
             let n = ((PAGE_SIZE - in_page) as usize).min(src.len() - done);
             if self.pages[page] == 0 {
-                self.pages[page] = pmm::alloc_zeroed().ok_or(-ENOSPC)?;
+                self.pages[page] = pool.take().ok_or(-ENOSPC)?;
             }
             phys::write(self.pages[page] + in_page, &src[done..done + n]);
             done += n;
@@ -199,13 +200,36 @@ impl Node {
         Ok(())
     }
 
-    /// Empties the file and gives its pages back.
-    fn truncate(&mut self) {
+    /// Empties the file and gives its pages back to `pool`.
+    fn truncate(&mut self, pool: &mut Pool) {
         for frame in self.pages.iter_mut().filter(|f| **f != 0) {
-            pmm::free_frame(*frame);
+            pool.give(*frame);
             *frame = 0;
         }
         self.size = 0;
+    }
+}
+
+/// The frames for the contents of files, which the kernel took at boot: a stack of the free
+/// ones.
+struct Pool {
+    free: [u64; POOL_FRAMES],
+    len: usize,
+}
+
+impl Pool {
+    /// A zeroed frame, if one is free.
+    fn take(&mut self) -> Option<u64> {
+        self.len = self.len.checked_sub(1)?;
+        let frame = self.free[self.len];
+        phys::zero(frame, PAGE_SIZE as usize);
+        Some(frame)
+    }
+
+    /// Gives `frame` back.
+    fn give(&mut self, frame: u64) {
+        self.free[self.len] = frame;
+        self.len += 1;
     }
 }
 
@@ -235,10 +259,15 @@ impl Open {
 struct Fs {
     nodes: [Node; MAX_NODES],
     open: [Open; MAX_OPEN],
+    pool: Pool,
 }
 
 static FS: Lock<Fs> = Lock::new(Fs {
     nodes: [Node::FREE; MAX_NODES],
+    pool: Pool {
+        free: [0; POOL_FRAMES],
+        len: 0,
+    },
     open: {
         let mut open = [Open::FREE; MAX_OPEN];
         // The terminal: never freed.
@@ -304,12 +333,21 @@ impl Fs {
     }
 }
 
-/// Unpacks the boot ramdisk (a ustar archive) into the file system.
+/// Takes the file system's frames (at boot, before the memory server has the rest), and
+/// unpacks the boot ramdisk (a ustar archive) into it.
 ///
 /// Returns the number of files. Entries that are neither files nor
 /// directories, or that do not fit, are skipped.
 pub(crate) fn init(archive: &[u8]) -> usize {
     let mut fs = FS.lock();
+    while fs.pool.len < POOL_FRAMES {
+        let Some(frame) = frames::boot_take(Use::Kernel) else {
+            break;
+        };
+        let n = fs.pool.len;
+        fs.pool.free[n] = frame;
+        fs.pool.len += 1;
+    }
     // The root directory.
     let _ = fs.create(&Path::ROOT, Kind::Dir);
     let mut files = 0;
@@ -323,7 +361,8 @@ pub(crate) fn init(archive: &[u8]) -> usize {
         let Ok(i) = fs.create(&path, entry.kind) else {
             break;
         };
-        if entry.kind == Kind::File && fs.nodes[i].write_at(0, entry.data).is_ok() {
+        let Fs { nodes, pool, .. } = &mut *fs;
+        if entry.kind == Kind::File && nodes[i].write_at(0, entry.data, pool).is_ok() {
             files += 1;
         }
     }
@@ -379,7 +418,8 @@ pub(crate) fn open(dir: Option<usize>, raw_path: &[u8], flags: u64) -> Result<us
             }
             let i = fs.node_of(&path, Kind::File)?;
             if write && flags & O_TRUNC != 0 {
-                fs.nodes[i].truncate();
+                let Fs { nodes, pool, .. } = &mut *fs;
+                nodes[i].truncate(pool);
             }
             i
         }
@@ -403,25 +443,6 @@ pub(crate) fn open(dir: Option<usize>, raw_path: &[u8], flags: u64) -> Result<us
         append: flags & O_APPEND != 0,
     };
     Ok(slot)
-}
-
-/// Copies the whole file at `raw_path` into `buf` and returns its size: how
-/// the kernel reads a program to run.
-///
-/// A directory is `-EACCES`, as for `execve`.
-pub(crate) fn read_file(raw_path: &[u8], buf: &mut [u8; MAX_FILE]) -> Result<usize, i64> {
-    let path = Path::parse(raw_path)?;
-    let fs = FS.lock();
-    match fs.kind_of(&path) {
-        None => Err(-ENOENT),
-        Some(Kind::Dir) => Err(-EACCES),
-        Some(_) => {
-            let node = &fs.nodes[fs.find(&path).ok_or(-ENOENT)?];
-            let size = node.size as usize;
-            node.read_at(0, &mut buf[..size]);
-            Ok(size)
-        }
-    }
 }
 
 /// Records another file descriptor referring to description `ofd`.
@@ -496,7 +517,8 @@ pub(crate) fn write(ofd: usize, space: AddressSpace, buf: u64, len: u64) -> Tran
     if !open.write {
         return Transfer::Done(-EBADF);
     }
-    let node = &mut fs.nodes[open.node];
+    let Fs { nodes, pool, .. } = &mut *fs;
+    let node = &mut nodes[open.node];
     let start = if open.append { node.size } else { open.offset };
     let mut chunk = [0u8; CHUNK];
     let mut done = 0;
@@ -513,7 +535,7 @@ pub(crate) fn write(ofd: usize, space: AddressSpace, buf: u64, len: u64) -> Tran
             error = -EFAULT;
             break;
         }
-        if let Err(e) = node.write_at(start + done as u64, &chunk[..n]) {
+        if let Err(e) = node.write_at(start + done as u64, &chunk[..n], pool) {
             error = e;
             break;
         }

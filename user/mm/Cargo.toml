@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: MIT
+
+[package]
+name = "mm"
+version = "0.5.0"
+edition = "2021"
+description = "HaisuliOS memory server: the frame allocator, address space layout, demand paging, mmap, loading programs"
+license = "MIT"
+
+[dependencies]
+haisuli-rt = { path = "../rt" }
+
+[lints]
+workspace = true

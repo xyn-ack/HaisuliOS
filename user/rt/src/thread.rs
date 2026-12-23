@@ -25,7 +25,7 @@
 
 use crate::abi::clone::THREAD_FLAGS;
 use crate::abi::errno::EAGAIN;
-use crate::abi::mman::{PROT_READ, PROT_WRITE};
+use crate::abi::mman::{MAP_PRIVATE, PROT_READ, PROT_WRITE};
 use crate::arch;
 use crate::sys::{self, Errno, Result};
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -82,7 +82,7 @@ impl Thread {
 fn stack_top(slot: usize) -> Result<u64> {
     let mut base = STACK[slot].load(Ordering::Acquire);
     if base == 0 {
-        base = sys::mmap(STACK_SIZE, PROT_READ | PROT_WRITE)?;
+        base = sys::mmap(0, STACK_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE)?;
         STACK[slot].store(base, Ordering::Release);
     }
     Ok(base + STACK_SIZE)

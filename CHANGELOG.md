@@ -4,6 +4,109 @@ What changed in each version of HaisuliOS. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); the goals and the
 roadmap are in [TODO.md](TODO.md).
 
+## 0.5.0
+
+Memory management moves out of the kernel into a user-space **memory server** (`user/mm`). The
+kernel has no frame allocator any more, lays out no address space and loads no program but one:
+it starts the memory server first, hands it the machine's memory, and keeps the mechanisms (the
+page tables, TLB shootdown between CPUs, and a record of every frame that keeps memory isolated
+whatever the server asks). Every decision is the server's: its own frame allocator, behind a
+trait so that another policy (a buddy allocator, say) needs no kernel change; where everything
+goes in an address space; loading programs; and, new, demand paging, with `munmap`, `mprotect`,
+`brk` and `MAP_FIXED`, and a stack that grows. The tests came first, as an explicit group
+(`make check TEST_EXPLICIT="mm"`), and pass on x86_64 and arm64.
+
+### Added
+
+The memory server, `user/mm` (boot module `mm`, which must come first):
+
+- It has every free frame of RAM (`mem_ranges` at boot: `[mm] serving memory: 29577 frames
+  (115 MiB) free, bitmap allocator`). Its frame allocator is a `FrameAllocator`: a bitmap that
+  hands out the lowest free frame, so far. The last 256 frames go to system servers and page
+  tables only, so a program that takes all the memory it can gets its faults refused, not the
+  servers.
+- It builds every address space but its own, and decides its layout: the image, a heap above it
+  (`brk`, up to 1 GiB), `mmap`s from `0x0000_0100_0000_0000` on (lowest free first, an unmapped
+  page after each), and an 8 MiB stack below `0x0000_7FFF_FFFF_F000`.
+- It loads every program: init and the process server from the boot modules (`[mm] started task
+  2 (init): 71 KiB image`), every other from the file system for the process server
+  (`abi::mm::OP_LOAD`: `execve`, and the system servers), with the ELF checks and the initial
+  stack that the kernel used to have. It copies memory for `fork` (`OP_FORK`).
+- Demand paging: a page gets memory when it is first touched: the bss, the heap, the stack and
+  every `mmap`. The kernel forwards page faults of user mode (`OP_FAULT`); the server resolves
+  them, or the process dies of `SIGSEGV`. A fault also gives memory to the pages around it
+  (the aligned window of 8 pages: *fault-around*). A program may map more than the machine has.
+- `mmap` (private anonymous memory, optionally `MAP_FIXED` or at a hinted address), `munmap`,
+  `mprotect` and `brk`, with their Linux numbers; memory is never writable and executable at
+  once (`EACCES`). The kernel forwards the system calls; `rt::sys` has `mmap`, `munmap`,
+  `mprotect` and `brk`.
+- It maps the registers of a device granted to a driver (`OP_MAP_DEVICE`), where it likes.
+
+In the kernel:
+
+- `kernel/frames.rs`, the frame table: what every frame of RAM is for (the kernel's, the memory
+  server's free or mapped ones, with a count of mappings, or a page table). The kernel takes what
+  it needs at boot (the file system's pool, the memory server's first address space) and hands
+  the rest over (`[kernel] 29577 frames (115 MiB) for the memory server`).
+- `kernel/memory.rs`, the memory server's system calls: `vm_space_new`, `vm_space_destroy`,
+  `vm_map` (with the page tables it needs from *spare* frames that the server passes along),
+  `vm_unmap`, `vm_protect`, `vm_walk`, `vm_map_device`, `frame_write`, `frame_copy`,
+  `mem_ranges`, `module_info`, `module_read` and `task_space`, all checked against the frame
+  table; at most `VM_BATCH` (512) pages a call.
+- `kernel/tlb.rs`, TLB shootdown: when pages are unmapped or lose permissions, the CPUs that use
+  the address space forget them before their frames can be reused (an IPI on x86_64, which
+  every CPU that waits with interrupts disabled serves meanwhile; `TLBI VMALLE1IS` on arm64).
+  The arch contract's `PageTables` says how.
+- The kernel registers the memory server as `svc::MM`, its *memory manager*, for good; it hands
+  it the address spaces that nothing uses any more (`KMSG_SPACE_FREE`), and forwards the memory
+  system calls and page faults to it as calls that the thread makes. `ipc_args` gives a server
+  the arguments of such a call.
+- A page fault of user mode can be resolved: x86_64 has a page-fault stub that returns, and
+  arm64's translation, access flag and permission faults go to the memory server too. A thread
+  that waited for its fault looks at what happened meanwhile (an upcall, a stop) before it goes
+  back.
+- System calls fault in the pages of the buffers they are given before they touch them
+  (`task::user_buffer`): the kernel itself never faults on user memory.
+- `abi::ProgramImage` (what `task_spawn` and `task_exec` take), `abi::mm` (the memory server's
+  protocol), `abi::USER_BASE`, `abi::ipc_args` and the `MAP_*`, `PROT_NONE` and `VM_*` values.
+- `user/mm_test` (`/bin/mm_test`) and `test/test_mm.py` (explicit, `"mm"`): the memory server's
+  tests, written before it.
+
+### Changed
+
+- Boot: the kernel starts only the first boot module, the memory server, as task 1; the memory
+  server starts init and the process server (tasks 2 and 3). The process server gives boot
+  processes pids in the order they started, so init is still pid 1 and the process server pid
+  2; the memory server is no process. The boot modules are `mm`, `init`, `proc` and
+  `initrd.tar` (the Makefile, the arm64 bundle and the test harness).
+- `task_fork(thread, space)`, `task_exec(thread, image, flags)` and `task_spawn(image, flags)`
+  take the address space that the memory server built; `task_spawn` is the memory server's too.
+  A task's old address space goes back to the memory server rather than being freed.
+- `mmap` takes Linux's arguments (`addr`, `len`, `prot`, `flags`, `fd`, `offset`); the runtime's
+  `sys::mmap(addr, len, prot, flags)` adds `MAP_ANONYMOUS`.
+- Every access of the kernel to a user page happens under its address space's lock (which
+  unmapping takes too), without panics: a page that went meanwhile is `EFAULT`.
+- The RAM file system has a pool of frames of its own (8 MiB, taken at boot), no longer the
+  kernel's allocator.
+- `device_grant` of memory-mapped registers records the grant and has the memory server map them.
+- The process server calls the memory server (which never calls it) for `fork` and `execve`.
+- The stack of a program is 8 MiB and gets memory as it grows (it was 32 KiB, all mapped).
+
+### Fixed
+
+- A thread's `pause` (or `wait4`) could end with `EINTR` although no handler had run in it: a
+  signal that became an upcall while the `pause` was still queued at the process server, and
+  that the kernel gave to another thread, ended it anyway. `task_upcall` now returns the thread
+  that takes the upcall, and the process server ends only that thread's wait. (`smp_test
+  signals` failed now and then, looking like a hang.)
+
+### Removed
+
+- `kernel/pmm.rs`, the frame allocator, and the kernel's loading of programs from the file
+  system (`fs::read_file`, the exec buffers): the memory server loads them.
+- `vmm::clone_user_space` (the memory server copies memory for `fork`) and the per-task `mmap`
+  bump pointer.
+
 ## 0.4.0
 
 HaisuliOS runs on a second CPU architecture: arm64, on QEMU's `virt` machine. `make ARCH=aarch64`

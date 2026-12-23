@@ -91,6 +91,47 @@ pub(crate) extern "C" fn interrupt_handler(vector: u64, f: &mut TrapFrame) {
     crate::irq::dispatch(source(vector), f);
 }
 
+/// Page-fault error code bits (SDM 4.7).
+mod fault_error {
+    /// The access was a write.
+    pub(super) const WRITE: u64 = 1 << 1;
+    /// The access was an instruction fetch.
+    pub(super) const FETCH: u64 = 1 << 4;
+}
+
+/// Called by the page-fault stub in [`super::entry`] for a fault of user mode, with the
+/// interrupted registers and the error code.
+///
+/// The memory server resolves the fault (the thread waits for it), and the thread makes the
+/// access again; or it does not, and the task ends.
+pub(crate) extern "C" fn page_fault_handler(f: &mut TrapFrame, error: u64) {
+    let address = cpu::fault_address(); // Before anything else can fault.
+    let mut access = 0;
+    if error & fault_error::WRITE != 0 {
+        access |= haisuli_abi::mm::FAULT_WRITE;
+    }
+    if error & fault_error::FETCH != 0 {
+        access |= haisuli_abi::mm::FAULT_EXEC;
+    }
+    if task::page_fault(address, access) {
+        task::fault_return(f);
+        return;
+    }
+    // One message, so that nothing cuts into it.
+    let mut log = crate::serial::lock();
+    let _ = writeln!(
+        log,
+        "\n[user] #14 ({}) err={:#x} rip={:#x} rsp={:#x}",
+        Exception::PageFault.name(),
+        error,
+        f.rip,
+        f.rsp
+    );
+    let _ = writeln!(log, "    faulting address (CR2) = {:#x}", address);
+    drop(log);
+    task::end_current(Why::Fault)
+}
+
 /// Called by the exception stubs in [`super::entry`].
 pub(crate) extern "C" fn exception_handler(f: &ExceptionFrame) -> ! {
     let exception = Exception::from_vector(f.vector);

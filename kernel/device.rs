@@ -9,10 +9,14 @@
 //! privileged) and binds the interrupt line with `irq_bind` (see [`crate::irq`]).
 //!
 //! Only the devices the machine lists can be granted, and only their own registers: a driver
-//! never gets anything else of the machine, nor memory of the kernel or other tasks.
+//! never gets anything else of the machine, nor memory of the kernel or other tasks. Where
+//! memory-mapped registers go in the driver's address space is the memory server's decision, as
+//! for any memory: the kernel records the grant, and maps them where the memory server says.
 
+#[cfg(doc)]
+use crate::memory;
 use crate::platform::{Board, Machine, Registers};
-use crate::{task, vmm};
+use crate::task;
 use haisuli_abi::device::{DeviceInfo, DEVICE_INFO_LEN, NO_IRQ, SPACE_MMIO, SPACE_PORTS};
 use haisuli_abi::errno::{EFAULT, EINVAL, ENODEV, EPERM};
 use haisuli_abi::PROC_NAME_LEN;
@@ -40,7 +44,7 @@ pub(crate) fn info(id: u64, buf: u64, len: u64) -> i64 {
         irq: device.irq.map_or(NO_IRQ, |line| line as u64),
         name,
     };
-    if vmm::copy_to_user(task::current_space(), buf, &info.to_bytes()) {
+    if task::copy_out(buf, &info.to_bytes()) {
         0
     } else {
         -EFAULT
@@ -49,7 +53,8 @@ pub(crate) fn info(id: u64, buf: u64, len: u64) -> i64 {
 
 /// Gives the calling, privileged task the registers of device `id` (the `device_grant` system
 /// call): I/O ports become usable, and the first one is returned; memory-mapped registers are
-/// mapped into the task's address space, and their address is returned.
+/// mapped into the task's address space (by the memory server, see [`memory::map_device`]), and
+/// their address is returned.
 pub(crate) fn grant(id: u64) -> i64 {
     if !task::current_privileged() {
         return -EPERM;
@@ -62,9 +67,6 @@ pub(crate) fn grant(id: u64) -> i64 {
             Ok(()) => base as i64,
             Err(e) => e,
         },
-        Registers::Mmio { base, len } => match task::map_device(base, len) {
-            Ok(address) => address as i64,
-            Err(e) => e,
-        },
+        Registers::Mmio { base, len } => task::grant_device_memory(id, base, len),
     }
 }

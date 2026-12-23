@@ -5,20 +5,23 @@ A tiny, bare-bones **microkernel** for **x86_64** (a PC) and **arm64** (QEMU's
 No external crates, no bootloader crate, no nightly features: just `core`,
 inline assembly, and a Multiboot v1 header or a Linux arm64 Image header.
 
-> Status: v0.4.0. It runs on x86_64 and arm64, and provides virtual memory,
-> tasks with any number of threads, a preemptive scheduler on every CPU of the
-> machine (SMP), IPC and user-space drivers, which get their devices granted by
-> the kernel; POSIX processes, `execve` and signals with job control are
-> implemented by a user-space process server, which loads programs from the file
-> system and restarts a system server that dies, and the system boots into an
-> interactive console served by a user-space console server. It is **not** yet a
-> full POSIX system: there is no libc, and the file system is a RAM disk.
+> Status: v0.5.0. It runs on x86_64 and arm64, and provides tasks with any
+> number of threads, a preemptive scheduler on every CPU of the machine (SMP),
+> IPC and user-space drivers, which get their devices granted by the kernel.
+> Memory is managed by a user-space memory server, with its own frame
+> allocator, demand paging, `mmap`, `munmap`, `mprotect` and `brk`: the kernel
+> keeps only the page tables and the record of every frame that keeps memory
+> isolated. POSIX processes, `execve` and signals with job control are
+> implemented by a user-space process server, which restarts a system server
+> that dies, and the system boots into an interactive console served by a
+> user-space console server. It is **not** yet a full POSIX system: there is no
+> libc, and the file system is a RAM disk.
 
 More documents:
 
 * [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): how it works inside: the source
-  layout, boot, CPUs and threads, the system calls, processes, programs, files,
-  the console and signals.
+  layout, boot, CPUs and threads, memory, the system calls, processes, programs,
+  files, the console and signals.
 * [docs/TESTING.md](docs/TESTING.md): how it is tested.
 * [CHANGELOG.md](CHANGELOG.md): what changed in each version.
 * [TODO.md](TODO.md): the goals and the roadmap.
@@ -27,21 +30,26 @@ More documents:
 
 | In the kernel (mechanism)                             | In user space (policy)                      |
 |-------------------------------------------------------|---------------------------------------------|
-| Physical memory manager (bitmap frame allocator)      | **Process server**: POSIX processes (`user/proc`): pids, `fork`, `execve`, `exit`, `wait4`, zombies, `getpid`, process groups and sessions, signals, and what threads mean for all of them; starts the system servers listed in `/etc/servers`, and restarts one that dies |
-| Virtual memory: 4-level paging, per-task spaces       | **Console server**: COM1 driver, line discipline and the job control terminal (`user/console`, run from `/sbin/console`) |
+| The frame table: who owns each frame (isolation); hands the free memory to the memory server at boot | **Memory server** (`user/mm`): the frame allocator (a bitmap, behind a `FrameAllocator` trait), every address space's layout, demand paging (page faults, a stack that grows), loading programs (ELF, arguments), `mmap`, `munmap`, `mprotect`, `brk`, copying memory for `fork`; starts init and the process server |
+| Page tables: mapping, unmapping and protecting on the memory server's behalf, TLB shootdown between CPUs | **Process server**: POSIX processes (`user/proc`): pids, `fork`, `execve`, `exit`, `wait4`, zombies, `getpid`, process groups and sessions, signals, and what threads mean for all of them; starts the system servers listed in `/etc/servers`, and restarts one that dies |
+| Forwarding the memory system calls to the memory server | **Console server**: COM1 driver, line discipline and the job control terminal (`user/console`, run from `/sbin/console`) |
 | Tasks and their threads (`clone`, `exit`, `gettid`), kernel stacks, context switch | **Runtime** (`user/rt`): threads (`thread::spawn`, `join`), `nprocs` |
 | Every CPU (SMP): started at boot, per-CPU state, APIC timer, IPIs; one preemptive scheduler for all | **init**: motd, then a job control shell (`user/init`) |
 | Task control for the task manager: copy, end, stop, continue, upcalls | Job control policy: who is in the foreground, what Ctrl-C means |
-| `mmap` (anonymous)                                    | Shell redirections (`>`, `>>`, `<`, `2>&1`) |
-| RAM file system (the unpacked ramdisk), file descriptors | Programs in `/bin` (`user/coreutils`, and the test programs `user/probe_test` and `user/smp_test`) |
+|                                                       | Shell redirections (`>`, `>>`, `<`, `2>&1`) |
+| RAM file system (the unpacked ramdisk), file descriptors | Programs in `/bin` (`user/coreutils`, and the test programs `user/probe_test`, `user/smp_test` and `user/mm_test`) |
 | IPC: async notifications + synchronous calls with data transfer |                                   |
 | IRQ forwarding, device grants to drivers (I/O ports)  |                                             |
-| ELF loader: boot modules, and programs from the file system (argv/envp on the stack) |             |
+| ELF loader for the memory server alone (it loads every other program) |                     |
 | Well-known service registry                           |                                             |
-| Exceptions -> end the task, report it to the task manager |                                         |
+| Exceptions: page faults to the memory server; what it does not resolve ends the task, reported to the task manager |     |
 
 The kernel contains no device drivers apart from a write-only debug log on
-COM1 (which the console server also sends its output through), and it knows
+COM1 (which the console server also sends its output through), it manages no
+memory (the memory server decides which frame backs which page, and where
+everything goes in an address space; the kernel keeps the page tables and the
+record of every frame that keeps memory isolated, see
+[Memory](docs/ARCHITECTURE.md#memory)), and it knows
 nothing about POSIX processes: it runs *tasks* (an address space with one or
 more threads), on all the CPUs, and the process server builds processes, with
 their pids, parents, exit statuses and signals, on top of them (see
@@ -63,12 +71,14 @@ abi/              system call numbers (per architecture), errno values, IPC prot
                   device descriptions (kernel + user)
 user/rt/          user runtime: entry point, system calls, POSIX process calls, threads, print!,
                   device access; all of user space's assembly, in src/arch/
+user/mm/          memory server: the frame allocator, address spaces, programs, the memory calls
 user/proc/        process server: POSIX processes, signals and execve
 user/console/     console server (/sbin/console)
 user/init/        init (pid 1): /etc/motd, then a job control shell
 user/coreutils/   programs for /bin: echo, true, false, nproc
 user/probe_test/  /bin/probe_test, a test program
 user/smp_test/    /bin/smp_test, a test program for multiple CPUs and threads
+user/mm_test/     /bin/mm_test, a test program for the memory server
 rootfs/           contents of the boot ramdisk, besides the programs the build adds
 test/             tests (see docs/TESTING.md)
 docs/             architecture and testing documentation
@@ -114,11 +124,13 @@ the bare-metal target too; outputs land in `target/x86_64-unknown-none/`.
 
 Why the `objcopy` step? QEMU's `-kernel` loader only accepts 32-bit ELF files;
 the kernel itself switches to long mode in `kernel/arch/x86_64/boot.rs`.
-QEMU passes the boot modules with `-initrd "build/init,build/proc,build/initrd.tar"`.
-With GRUB you can boot the 64-bit ELF directly:
+QEMU passes the boot modules with
+`-initrd "build/mm,build/init,build/proc,build/initrd.tar"`: the memory server
+must come first. With GRUB you can boot the 64-bit ELF directly:
 
 ```
 multiboot /boot/haisulios
+module    /boot/mm mm
 module    /boot/init init
 module    /boot/proc proc
 module    /boot/initrd.tar initrd
@@ -140,13 +152,15 @@ On arm64 (`make ARCH=aarch64 run`), the banner says `aarch64`, and the console
 is `UART0 (IRQ 1)`, QEMU `virt`'s PL011; the rest is the same.
 
 ```
-HaisuliOS 0.4.0 - x86_64 microkernel
-[pmm] 31924 frames free (124 MiB)
-[kernel] started task 1 (init): 72 KiB image
-[kernel] started task 2 (proc): 48 KiB image
-[kernel] ramdisk "initrd.tar": 280 KiB
+HaisuliOS 0.5.0 - x86_64 microkernel
+[kernel] started task 1 (mm): 249 KiB image
+[kernel] ramdisk "initrd.tar": 350 KiB
+[kernel] 29577 frames (115 MiB) for the memory server
 [kernel] 1 CPU online
 [kernel] entering user space
+[mm] serving memory: 29577 frames (115 MiB) free, bitmap allocator
+[mm] started task 2 (init): 71 KiB image
+[mm] started task 3 (proc): 49 KiB image
 [proc] started pid 3 (console) from /sbin/console
 [proc] serving POSIX processes
 [console] serving COM1 (IRQ 4)
@@ -200,6 +214,7 @@ make check                          # build, then run every test
 make check TEST_ARGS="echo"         # only tests whose id contains "echo"
 make check TEST_EXPLICIT="process-server"  # only the explicit tests named process-server
 make check TEST_EXPLICIT="smp"      # the SMP and thread tests, on machines with 1 to 4 CPUs
+make check TEST_EXPLICIT="mm"       # the memory server tests (test first: written before it)
 make check TEST_ARGS="--cpus 4"     # every other test, on machines with 4 CPUs
 ```
 
@@ -251,7 +266,7 @@ HaisuliOS is licensed under the MIT License
 
 ## Known limitations
 
-By design for v0.4; [TODO.md](TODO.md) has the plans for them.
+By design for v0.5; [TODO.md](TODO.md) has the plans for them.
 
 * On x86_64, an identity-mapped kernel in the low 1 GiB (not higher-half, as
   arm64's is); RAM above 1 GiB unused (on arm64, beyond the first 1 GiB of RAM).
@@ -263,8 +278,8 @@ By design for v0.4; [TODO.md](TODO.md) has the plans for them.
   takes no task, only a record in the process server, which keeps up to 64
   processes, zombies included.
 * Threads: no futex yet, so `join` waits by yielding; no thread-local storage
-  (`CLONE_SETTLS`); no `munmap`, so a thread stack is reused by later threads
-  of the process rather than freed. Signal masks and dispositions belong to the
+  (`CLONE_SETTLS`); a thread stack is reused by later threads of the process
+  rather than unmapped. Signal masks and dispositions belong to the
   process, not to each thread, and a signal goes to a thread in `pause` or
   `wait4` if there is one, otherwise to one the kernel picks. A device granted
   by one thread becomes usable by the other threads of its task only the next
@@ -273,6 +288,12 @@ By design for v0.4; [TODO.md](TODO.md) has the plans for them.
   limit), with at most 4 KiB of arguments and environment. There is no
   `PATH`, no close-on-exec and no `#!` scripts. Boot-module memory is not
   reclaimed after the programs are loaded.
+* Memory: only private anonymous memory can be mapped (no files, no
+  `MAP_SHARED`); `fork` copies every page that has memory (no copy-on-write);
+  there is no swapping (nor a disk to swap to). The memory server is trusted and
+  nothing restarts it: if it ended, the kernel would panic. The file system
+  keeps 8 MiB of its own, and the memory server tracks at most 40 address spaces
+  of up to 96 areas each.
 * The kernel debug log and the console server share COM1. Each message, and
   each piece of terminal output, goes out in one piece (the console server
   sends its output through the kernel's transmitter), but log lines can still
