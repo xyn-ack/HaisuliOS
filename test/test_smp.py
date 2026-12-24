@@ -327,3 +327,10 @@ def test_a_signal_ends_the_pause_of_the_thread_that_waits(sh):
     # The process server's POSIX layer: a signal for the process goes to a thread that waits in
     # `pause`, whose handler runs in that thread.
     smp_test(sh, "signals", hang=": the pause in a thread never ended")
+
+
+@cpus(4)
+def test_processes_copy_to_and_from_each_other_at_once(sh):
+    # A copy between two address spaces needs both: two CPUs that copy in opposite directions must
+    # not each hold what the other waits for.
+    smp_test(sh, "ipc", timeout=60, hang=": two CPUs may wait for each other's address space")

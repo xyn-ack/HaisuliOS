@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: MIT
+
+[package]
+name = "ipc_bench"
+version = "0.5.0"
+edition = "2021"
+description = "HaisuliOS benchmark: IPC and what is built on it"
+license = "MIT"
+
+[dependencies]
+haisuli-rt = { path = "../rt" }
+
+[lints]
+workspace = true

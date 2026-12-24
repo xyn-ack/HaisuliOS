@@ -79,6 +79,7 @@ user/coreutils/   programs for /bin: echo, true, false, nproc
 user/probe_test/  /bin/probe_test, a test program
 user/smp_test/    /bin/smp_test, a test program for multiple CPUs and threads
 user/mm_test/     /bin/mm_test, a test program for the memory server
+user/ipc_bench/   /bin/ipc_bench, a benchmark of IPC (make bench)
 rootfs/           contents of the boot ramdisk, besides the programs the build adds
 test/             tests (see docs/TESTING.md)
 docs/             architecture and testing documentation
@@ -197,7 +198,6 @@ haisuli# wait 4
 haisuli# echo $?
 143
 haisuli# exit
-[proc] pid 1 (init) exited (wait status 0x0)
 [proc] init exited - shutting down
 [kernel] powering off
 ```

@@ -22,9 +22,9 @@ The shell cannot see where a call is served, so the tests check what a user can 
   one (PPID 0) like the other boot modules. init is still pid 1.
 * Like the console server, it announces itself on the debug log with a line starting with
   `[proc] serving`.
-* Exit statuses belong to the server, not the kernel. The server logs the end of every process as
-  `[proc] pid N (name) exited (wait status 0x...)` with its POSIX wait status, in the format that
-  the kernel used before. The kernel's log never mentions a wait status.
+* Exit statuses belong to the server, not the kernel. The server logs the end of a process as
+  `[proc] pid N (name) exited (wait status 0x...)` with its POSIX wait status, unless that is 0, in
+  the format that the kernel used before. The kernel's log never mentions a wait status.
 * A zombie is only the server's record of an exit status that the parent has not collected yet.
   It holds no kernel resources, so more zombies can exist than the kernel has process slots.
 * The rest of the behaviour stays the same: `test_process.py` covers fork, wait and signal

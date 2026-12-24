@@ -128,7 +128,8 @@ def run_machine(test_id, func):
     start = time.monotonic()
     machine = None
     try:
-        machine = haisuli.Machine(cpus=getattr(func, "cpus", None))
+        machine = haisuli.Machine(cpus=getattr(func, "cpus", None),
+                                  qemu_args=getattr(func, "qemu_args", ()))
         func(machine)
         machine.check_healthy()
         status, message = "PASS", ""

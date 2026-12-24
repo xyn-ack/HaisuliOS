@@ -91,13 +91,25 @@ def cpus(n):
     return mark
 
 
+# QEMU's arguments for a clock that advances 1 ns per instruction, so that time measured in the
+# machine is a number of instructions, the same in every run and on every host. One CPU only.
+ICOUNT = ("-accel", "tcg", "-icount", "shift=0,sleep=off")
+
+
+def icount(test):
+    """Decorator: the test's machine has one CPU, whose clock counts instructions (`ICOUNT`)."""
+    test.cpus = 1
+    test.qemu_args = ICOUNT
+    return test
+
+
 class Machine:
     """One QEMU instance running HaisuliOS, booted to the first prompt.
 
-    It has `cpus` CPUs, or `config.cpus` if that is None.
+    It has `cpus` CPUs, or `config.cpus` if that is None; `qemu_args` are more arguments for QEMU.
     """
 
-    def __init__(self, config=Config, cpus=None):
+    def __init__(self, config=Config, cpus=None, qemu_args=()):
         self.config = config
         self.cpus = cpus if cpus is not None else config.cpus
         # Everything the console printed so far, decoded, with the terminal's
@@ -120,6 +132,7 @@ class Machine:
             "-nic", "none",
             "-no-reboot",
             *config.arch.machine,
+            *qemu_args,
         ]
         if self.cpus is not None:
             cmd += ["-smp", str(self.cpus)]

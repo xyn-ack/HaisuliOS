@@ -27,7 +27,7 @@
 
 use crate::arch::{phys, PageTables, Paging, Prot};
 use crate::frames::{self, Use, PAGE_SIZE};
-use crate::sync::Lock;
+use crate::sync::{Guard, Lock};
 use crate::tlb;
 use haisuli_abi::errno::{EACCES, EEXIST, EINVAL, ENOMEM};
 use haisuli_abi::mman::{VM_DEVICE, VM_EXEC, VM_USER, VM_WRITE};
@@ -88,12 +88,25 @@ impl AddressSpace {
 /// walks the tables without the lock: entries are changed with single writes, and what it may
 /// have cached is invalidated ([`crate::tlb`]) before a frame may be used elsewhere.
 ///
-/// Nobody holds two of these locks at once (two spaces may share one).
+/// Two spaces may share a lock. Only [`lock_both`] takes two locks at once, always the lower one
+/// first, so that two CPUs never wait for each other's.
 static LOCKS: [Lock<()>; SPACE_LOCKS] = [const { Lock::new(()) }; SPACE_LOCKS];
 const SPACE_LOCKS: usize = 32;
 
-fn lock(space: AddressSpace) -> crate::sync::Guard<'static, ()> {
-    LOCKS[(space.0 / PAGE_SIZE) as usize % SPACE_LOCKS].lock()
+/// The index of the lock of `space` in [`LOCKS`].
+fn lock_index(space: AddressSpace) -> usize {
+    (space.0 / PAGE_SIZE) as usize % SPACE_LOCKS
+}
+
+fn lock(space: AddressSpace) -> Guard<'static, ()> {
+    LOCKS[lock_index(space)].lock()
+}
+
+/// Takes the locks of both `a` and `b`, or the one that they share.
+fn lock_both(a: AddressSpace, b: AddressSpace) -> (Guard<'static, ()>, Option<Guard<'static, ()>>) {
+    let (a, b) = (lock_index(a), lock_index(b));
+    let first = LOCKS[a.min(b)].lock();
+    (first, (a != b).then(|| LOCKS[a.max(b)].lock()))
 }
 
 /// The protection of a user mapping with the `mmap` protection `prot`: readable by user mode
@@ -551,15 +564,15 @@ pub(crate) fn boot_map(
 
 // ---- Access to user memory ----------------------------------------------------------------------
 
-/// Calls `f` with the physical address of user address `va` in `space`, under the space's lock,
-/// if the page is mapped user memory (writable, if `write`); `None` if it is not.
+/// The physical address of user address `va` in `space`, if the page is mapped user memory
+/// (writable, if `write`). Call with the space's lock held, and use the address only under it.
 ///
 /// Device registers are not memory: they are never found.
-fn with_page<R>(space: AddressSpace, va: u64, write: bool, f: impl FnOnce(u64) -> R) -> Option<R> {
+#[inline(always)] // The walk is most of what a small copy costs.
+fn user_address(space: AddressSpace, va: u64, write: bool) -> Option<u64> {
     if !(USER_BASE..USER_LIMIT).contains(&va) {
         return None; // The kernel's half is not walked here.
     }
-    let _serialised = lock(space);
     let t = existing_page_table(space, va)?;
     let e = entry(t, idx(va, PAGE_LEVEL));
     if !Paging::is_present(e) || Paging::is_device(e) {
@@ -569,7 +582,14 @@ fn with_page<R>(space: AddressSpace, va: u64, write: bool, f: impl FnOnce(u64) -
     if !prot.user || (write && !prot.write) {
         return None;
     }
-    Some(f(Paging::target(e) | (va & PAGE_OFFSET)))
+    Some(Paging::target(e) | (va & PAGE_OFFSET))
+}
+
+/// Calls `f` with the physical address of user address `va` in `space` (see [`user_address`]),
+/// under the space's lock; `None` if there is none.
+fn with_page<R>(space: AddressSpace, va: u64, write: bool, f: impl FnOnce(u64) -> R) -> Option<R> {
+    let _serialised = lock(space);
+    user_address(space, va, write).map(f)
 }
 
 /// The first page of `[ptr, ptr + len)` in `space` that is not mapped user memory (writable if
@@ -638,8 +658,11 @@ pub(crate) fn copy_from_user(space: AddressSpace, src: u64, dst: &mut [u8]) -> b
     true
 }
 
-/// Copies `len` bytes of user memory from one address space to another, through a buffer of
-/// the kernel's (so that it never holds the locks of both).
+/// Copies `len` bytes of user memory from one address space to another; `false` if part of
+/// either range is not mapped (writable, for `dst`; then what came before may have been written).
+///
+/// It copies straight from frame to frame, as much at a time as lies in one page on both sides,
+/// under the locks of both address spaces.
 pub(crate) fn copy_user_to_user(
     dst_space: AddressSpace,
     dst: u64,
@@ -647,17 +670,21 @@ pub(crate) fn copy_user_to_user(
     src: u64,
     len: u64,
 ) -> bool {
-    let mut buf = [0u8; 256];
     let mut done = 0;
     while done < len {
-        let n = (len - done).min(buf.len() as u64) as usize;
         let (Some(s), Some(d)) = (src.checked_add(done), dst.checked_add(done)) else {
             return false;
         };
-        if !copy_from_user(src_space, s, &mut buf[..n]) || !copy_to_user(dst_space, d, &buf[..n]) {
+        let n = (len - done).min(page_rest(s)).min(page_rest(d));
+        let _serialised = lock_both(src_space, dst_space);
+        let (Some(from), Some(to)) = (
+            user_address(src_space, s, false),
+            user_address(dst_space, d, true),
+        ) else {
             return false;
-        }
-        done += n as u64;
+        };
+        phys::copy(to, from, n as usize);
+        done += n;
     }
     true
 }

@@ -51,12 +51,12 @@ traceback and the full console transcript.
 What the shell cannot reach, the test program `/bin/probe_test` does:
 `probe_test CASE` runs one case (`restart`, `eintr`, `fault`, `task-exit`,
 `two-signals`, `pause-race`, `blocked-ignored`, `files`, `devices`, `clock`,
-`exec`, `exec-loop N`), prints `ok` or `FAIL` for each check, and exits with status 0
+`ipc-copy`, `exec`, `exec-loop N`), prints `ok` or `FAIL` for each check, and exits with status 0
 only if all passed. `test_probe.py` runs every case.
 
 `/bin/smp_test` does the same for multiple CPUs and threads (`test_smp.py`): `smp_test CASE [N]`,
 where `N` is the machine's number of CPUs, runs one case (`spin`, `threads`, `parallel N`,
-`thread-loop N`, `syscalls N`, `exit N`, `kill N`, `fault N`, `exec N`, `fork`, `signals`). It
+`thread-loop N`, `syscalls N`, `exit N`, `kill N`, `fault N`, `exec N`, `fork`, `signals`, `ipc`). It
 starts threads with the runtime's `thread::spawn`, on the kernel's `clone`.
 
 `/bin/mm_test` does the same for the memory server (`test_mm.py`): `mm_test CASE [N]` runs one
@@ -65,11 +65,38 @@ case (`lazy`, `zero`, `munmap`, `reuse`, `mprotect`, `wx`, `fixed`, `stack`, `st
 the memory calls by their Linux numbers and flags, as a libc would, and what is meant to fault
 does so in a child, whose end the case checks.
 
+## The benchmark
+
+`make bench` measures what IPC, and the calls built on it, cost: `test/bench_ipc.py` runs each case
+of `/bin/ipc_bench` on a machine of its own and prints a table. By default (`--mode icount`) the unit
+is *instructions* per operation, with QEMU's clock advancing 1 ns per instruction: the same in every
+run, so it shows small changes, but blind to what TLB misses, cache misses and entering the kernel
+cost on real hardware. `--mode kvm` measures that (with access to `/dev/kvm`), and `--mode tcg`
+gives rough times, also on several CPUs.
+
+```sh
+make bench                                     # measure, and compare with the baseline
+make bench BENCH_ARGS="--update-baseline"      # measure, and make that the baseline
+make bench BENCH_ARGS="--save before.json"     # measure, and keep the results
+make bench BENCH_ARGS="--compare before.json"  # measure again, and show the change
+make bench BENCH_ARGS="--mode tcg --cpus 4 fork"  # only the cases that contain "fork"
+```
+
+`read N` less `call N` is the cost of copying `N` bytes to the server: the most that sharing the
+memory instead could save.
+
+`test_ipc_bench.py` runs the same cases as ordinary tests of `make check`, and fails if one costs
+over 10% more instructions than `test/ipc_baseline.json` says. A change that makes IPC cheaper, or
+dearer for a good reason, updates the baseline on both architectures (`make ARCH=aarch64 bench ...`
+too), so that the file's history shows the progress. A new compiler version may need that as well.
+
 ## The test files
 
 ```
 test/run_tests.py         runner: discovery, parallel execution, reporting
 test/haisuli.py           harness: Machine (boot, send, expect, run, run_raw)
+test/bench_ipc.py         the IPC benchmark's runner (see above)
+test/test_ipc_bench.py    what IPC costs, against test/ipc_baseline.json
 test/test_boot.py         boot messages, /etc/motd shown before the first prompt
 test/test_commands.py     help, echo, ls, cat, unknown commands, odd input
 test/test_line_editing.py echo, Backspace, Ctrl-U/C, escape sequences, long lines

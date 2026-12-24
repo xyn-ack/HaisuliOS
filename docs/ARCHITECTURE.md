@@ -166,6 +166,7 @@ user/coreutils/    programs for /bin: echo, true, false, nproc
 user/probe_test/   /bin/probe_test: a test program for what the shell cannot reach
 user/smp_test/     /bin/smp_test: a test program for multiple CPUs and threads
 user/mm_test/      /bin/mm_test: a test program for the memory server
+user/ipc_bench/    /bin/ipc_bench: a benchmark of IPC and what is built on it
 user/init/         init (pid 1): /etc/motd, then a job control shell
   src/words.rs     command line words: quotes, `$?`, `&`, redirection operators
   src/redirect.rs  applying (and undoing) redirections
@@ -388,7 +389,8 @@ unmaps pages (`vm_unmap`), changes their protection (`vm_protect`), lists what i
 (`vm_walk`), and takes an address space apart once no task uses it (`vm_space_destroy`), handing
 back the frames that came free. Every kernel access to user memory goes through the page tables,
 under the address space's lock, so a frame is never freed (and reused) while the kernel copies
-to or from it. A task runs in the address space it is started with (`task_spawn`, `task_exec`,
+to or from it. `ipc_read` and `ipc_write` copy straight from one task's frames to the other's, up
+to a page at a time, under the locks of both address spaces. A task runs in the address space it is started with (`task_spawn`, `task_exec`,
 `task_fork` take one); when nothing uses it any more, the kernel tells the memory server
 (`KMSG_SPACE_FREE`), which takes it apart.
 
@@ -597,8 +599,8 @@ few `u64` words per request:
   becomes a **zombie**, which is only a record in the server with its POSIX
   wait status. The task's memory and kernel slot are freed as soon as no CPU
   uses them any more. The server
-  logs the end, e.g. `[proc] pid 4 (init) exited (wait status 0xf)`,
-  reparents the orphans to init and completes the parent's `wait4`.
+  logs the end, e.g. `[proc] pid 4 (init) exited (wait status 0xf)`, unless the
+  wait status is 0 (the serial line is slow), reparents the orphans to init and completes the parent's `wait4`.
 * `wait4` and `pause` are answered later: the server keeps the call pending,
   so it never blocks on a client. Several threads of a process may wait at
   once; each gets its own answer.
@@ -658,7 +660,6 @@ no `PATH` variable yet). If there is no such file, the shell says so itself
 ```
 haisuli# /bin/echo hello world
 hello world
-[proc] pid 4 (echo) exited (wait status 0x0)
 haisuli# false
 [proc] pid 4 (false) exited (wait status 0x100)
 haisuli# echo $?

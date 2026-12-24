@@ -73,6 +73,14 @@ def test_a_program_keeps_its_pid_and_takes_its_name(sh):
     assert (pid, "false", 1 << 8) in exits_logged_since(sh, since)
 
 
+def test_only_an_unsuccessful_exit_is_logged(sh):
+    since = len(sh.transcript)
+    run(sh, "true")
+    assert exits_logged_since(sh, since) == []
+    run(sh, "false")
+    assert [(name, st) for _, name, st in exits_logged_since(sh, since)] == [("false", 1 << 8)]
+
+
 def test_a_program_inherits_the_redirections(sh):
     assert run(sh, "/bin/echo into a file > /out") == ""
     assert run(sh, "/bin/echo and more >> /out") == ""
@@ -86,7 +94,7 @@ def test_a_missing_program_is_not_found(sh):
     since = len(sh.transcript)
     assert run(sh, "/bin/nope") == "/bin/nope: command not found (try 'help')\n"
     assert status(sh) == STATUS_NOT_FOUND
-    # The shell looks before it forks.
+    # The shell looks before it forks: a child would have exited with a status that is logged.
     assert exits_logged_since(sh, since) == []
 
 

@@ -15,9 +15,9 @@
 //!   session and signal dispositions.
 //! - Exit statuses: a process that ends, by `exit`, a signal or a fault, becomes a *zombie*,
 //!   which is only a record here holding its POSIX wait status. Its task is gone at once, so a
-//!   zombie costs the kernel nothing. `wait4` reaps zombies; the end of every process is logged
-//!   with its wait status. Orphans are reparented to init, and when init ends the server powers
-//!   the machine off.
+//!   zombie costs the kernel nothing. `wait4` reaps zombies; the end of a process is logged with
+//!   its wait status, unless that is 0 (success). Orphans are reparented to init, and when init
+//!   ends the server powers the machine off.
 //! - Process groups and sessions (`setpgid`, `setsid`, ...), and which processes `kill` reaches.
 //! - Signals: dispositions, blocked and pending signals, and their effects. A default action
 //!   ends (`task_kill`), stops (`task_stop`) or continues (`task_cont`) the task; a caught
@@ -804,12 +804,15 @@ impl Server {
         p.waiters = [Waiter::NONE; MAX_WAITERS];
         p.signals.pending = SigSet::EMPTY;
         let (pid, ppid) = (p.pid, p.ppid);
-        log(format_args!(
-            "[proc] pid {} ({}) exited (wait status {:#x})",
-            pid,
-            p.name(),
-            p.wstatus
-        ));
+        // Not every command that did its job: the serial line is slow.
+        if p.wstatus != 0 {
+            log(format_args!(
+                "[proc] pid {} ({}) exited (wait status {:#x})",
+                pid,
+                p.name(),
+                p.wstatus
+            ));
+        }
         if pid == INIT_PID {
             log(format_args!("[proc] init exited - shutting down"));
             let _ = sys::power_off();

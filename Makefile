@@ -12,7 +12,7 @@ ELF     := $(REL)/haisulios
 
 # Programs in the ramdisk, by directory.
 SBIN     := console
-BIN      := echo true false nproc probe_test smp_test mm_test
+BIN      := echo true false nproc probe_test smp_test mm_test ipc_bench
 
 # CPUs of the machine that `make run` boots (up to 16).
 CPUS ?= 1
@@ -78,9 +78,10 @@ QEMU_FLAGS := $(MACHINE) -kernel $(IMG) -initrd "$(MODULES)" -m 128M -smp $(CPUS
               -display none -nic none -no-reboot
 
 # The user crates, which build for every architecture.
-USER_CRATES := haisuli-abi haisuli-rt mm init proc console coreutils probe_test smp_test mm_test
+USER_CRATES := haisuli-abi haisuli-rt mm init proc console coreutils probe_test smp_test mm_test \
+               ipc_bench
 
-.PHONY: all build run debug check portcheck rustfmt rustfmtcheck clean
+.PHONY: all build run debug check bench portcheck rustfmt rustfmtcheck clean
 
 all: $(IMG) $(PROGRAMS) $(RAMDISK) $(BUNDLE)
 
@@ -135,6 +136,12 @@ check: all
 	$(PYTHON) test/run_tests.py --arch $(ARCH) --qemu $(QEMU) --kernel $(IMG) \
 		--modules "$(MODULES)" $(foreach name,$(TEST_EXPLICIT),--explicit "$(name)") \
 		$(TEST_ARGS)
+
+# What IPC and the calls built on it cost (test/bench_ipc.py), in instructions. Pass options with
+# BENCH_ARGS, e.g. make bench BENCH_ARGS="--mode tcg --cpus 4" or BENCH_ARGS="--save before.json".
+bench: all
+	$(PYTHON) test/bench_ipc.py --arch $(ARCH) --qemu $(QEMU) --kernel $(IMG) \
+		--modules "$(MODULES)" $(BENCH_ARGS)
 
 # What keeps the system portable: every user crate builds for arm64 without warnings, user space
 # has no assembly outside its runtime's arch/ directory, and the kernel's generic files use the

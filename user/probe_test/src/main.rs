@@ -26,6 +26,8 @@
 //! - `devices`: what `device_info` says about the console, and that an ordinary program is not
 //!   granted devices.
 //! - `clock`: the monotonic clock never goes back, and advances.
+//! - `ipc-copy`: `ipc_read` and `ipc_write` copy exactly the bytes asked for, wherever the two
+//!   buffers lie in their pages.
 //! - `exec`: what `execve` keeps and what it resets, and that a failed `execve` returns.
 //! - `exec-loop N`: `N` `execve`s in a row: a leak would run out of memory.
 
@@ -36,7 +38,7 @@
 
 use core::fmt;
 use core::sync::atomic::{AtomicU32, Ordering};
-use haisuli_rt::abi::errno::{E2BIG, EACCES, EBADF, EINTR, ENODEV, ENOENT, ENOEXEC};
+use haisuli_rt::abi::errno::{E2BIG, EACCES, EBADF, EINTR, EIO, ENODEV, ENOENT, ENOEXEC};
 use haisuli_rt::abi::errno::{ENOTDIR, EPERM};
 use haisuli_rt::abi::fcntl::{AT_FDCWD, O_CREAT, O_DIRECTORY, O_RDONLY, O_RDWR, O_TRUNC};
 use haisuli_rt::abi::signal::{
@@ -141,6 +143,7 @@ fn main(info: haisuli_rt::StartInfo) -> i32 {
         "files" => files(&mut c),
         "devices" => devices(&mut c),
         "clock" => clock(&mut c),
+        "ipc-copy" => ipc_copy(&mut c),
         "exec" => exec(&mut c),
         "exec-stage2" => exec_stage2(&mut c, info),
         "exec-loop" => {
@@ -259,6 +262,118 @@ fn interrupted_wait(c: &mut Checks, restart: bool) {
         caught(SIGUSR1) == 1,
         format_args!("the handler ran once: {}", caught(SIGUSR1)),
     );
+}
+
+/// Bytes per page.
+const PAGE: usize = 4096;
+/// The size of the buffers of `ipc-copy`.
+const COPY_BUF: usize = 5 * PAGE;
+/// What the bytes that `ipc-copy` must not touch hold.
+const UNTOUCHED: u8 = 0xEE;
+/// The transfers of `ipc-copy`: where the client's buffer and the server's start in their first
+/// page, the offset in the client's buffer, and how many bytes.
+const TRANSFERS: [(usize, usize, usize, usize); 9] = [
+    (0, 0, 0, 1),
+    (0, 0, 0, PAGE),
+    (0, 0, 0, 3 * PAGE),
+    (8, 8, 0, 3 * PAGE),           // The pages of both end together.
+    (1, 0, 0, 2 * PAGE),           // Never together.
+    (PAGE - 1, 3, 0, PAGE + 2),    // One byte in the client's first page.
+    (3, PAGE - 1, 5, PAGE + 2),    // One byte in the server's.
+    (100, 2000, PAGE - 100, PAGE), // The offset ends the client's first page.
+    (4000, 1234, 777, 2 * PAGE + 13),
+];
+
+/// A buffer that starts at a page.
+#[repr(align(4096))]
+struct Pages([u8; COPY_BUF]);
+
+/// The byte at `i` of what `ipc-copy` copies: its period does not divide a page.
+fn pattern(i: usize) -> u8 {
+    (i % 251) as u8
+}
+
+/// Whether `buf` holds the pattern at `at..at + len`, and is untouched elsewhere.
+fn copied_exactly(buf: &[u8], at: usize, len: usize) -> bool {
+    buf.iter().enumerate().all(|(i, &b)| {
+        b == if (at..at + len).contains(&i) {
+            pattern(i - at)
+        } else {
+            UNTOUCHED
+        }
+    })
+}
+
+/// `ipc-copy`: every one of [`TRANSFERS`], in both directions, between this process and a child.
+///
+/// The operation of a call is twice the transfer's index, plus one for `ipc_write`.
+fn ipc_copy(c: &mut Checks) {
+    let me = sys::task_self();
+    let Some(child) = fork_child(c, || copy_server(me)) else {
+        return;
+    };
+    let server = match sys::ipc_recv() {
+        Ok(m) => m.sender,
+        Err(e) => return c.check(false, format_args!("the server is ready: errno {}", e.0)),
+    };
+    let mut pages = Pages([0; COPY_BUF]);
+    for (i, &(start, _, offset, len)) in TRANSFERS.iter().enumerate() {
+        let (at, end) = (start + offset, start + offset + len);
+        pages.0.fill(UNTOUCHED);
+        for (j, b) in pages.0[at..end].iter_mut().enumerate() {
+            *b = pattern(j);
+        }
+        let r = sys::ipc_call(server, 2 * i as u64, &mut pages.0[start..end]);
+        c.check(
+            r == Ok(len as u64) && copied_exactly(&pages.0, at, len),
+            format_args!("ipc_read {:?}: {:?}", TRANSFERS[i], r),
+        );
+        pages.0.fill(UNTOUCHED);
+        let r = sys::ipc_call(server, 2 * i as u64 + 1, &mut pages.0[start..end]);
+        c.check(
+            r == Ok(len as u64) && copied_exactly(&pages.0, at, len),
+            format_args!("ipc_write {:?}: {:?}", TRANSFERS[i], r),
+        );
+    }
+    let r = sys::waitpid(child as i64, 0);
+    c.check(
+        r == Ok((child, exited(CHILD_OK))),
+        format_args!("the server served every call: {:?}", r),
+    );
+}
+
+/// The server of [`ipc_copy`], for the client task `client`: replies with the number of bytes
+/// copied, or `-EIO` if they are not the right ones.
+fn copy_server(client: u64) -> i32 {
+    let mut pages = Pages([0; COPY_BUF]);
+    if sys::ipc_send(client, 0, 0).is_err() {
+        return CHILD_FAILED;
+    }
+    for _ in 0..2 * TRANSFERS.len() {
+        let Ok(m) = sys::ipc_recv() else {
+            return CHILD_FAILED;
+        };
+        let (_, start, offset, len) = TRANSFERS[m.a as usize / 2];
+        pages.0.fill(UNTOUCHED);
+        let copied = if m.a % 2 == 0 {
+            // More than there is: the kernel stops at the end of the client's buffer.
+            sys::ipc_read(m.sender, offset, &mut pages.0[start..start + len + 1])
+        } else {
+            for (j, b) in pages.0[start..start + len].iter_mut().enumerate() {
+                *b = pattern(j);
+            }
+            sys::ipc_write(m.sender, offset, &pages.0[start..start + len])
+        };
+        let status = match copied {
+            Ok(n) if copied_exactly(&pages.0, start, len) => n as i64,
+            Ok(_) => -EIO,
+            Err(e) => -e.0,
+        };
+        if sys::ipc_reply(m.sender, status).is_err() {
+            return CHILD_FAILED;
+        }
+    }
+    CHILD_OK
 }
 
 /// `fault`: a page fault in a child.

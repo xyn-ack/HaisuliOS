@@ -26,6 +26,8 @@
 //! - `fork`: a child forked by a process with a running thread has only the thread that forked.
 //! - `signals`: a signal sent to the process ends the `pause` of the thread that waits in it, and
 //!   its handler runs in that thread.
+//! - `ipc`: two processes call each other at the same time, and each copies from and to the
+//!   other's memory: the kernel must not wait for itself in a circle.
 //!
 //! After `exit`, `kill`, `fault` and `exec`, the case checks that the threads left every CPU by
 //! running `parallel N`: if one still spins, that never finishes.
@@ -85,6 +87,7 @@ fn main(info: haisuli_rt::StartInfo) -> i32 {
         ("threads", None) => threads(&mut c),
         ("fork", None) => fork(&mut c),
         ("signals", None) => signals(&mut c),
+        ("ipc", None) => ipc(&mut c),
         ("thread-loop", Some(n)) => thread_loop(&mut c, n),
         ("parallel" | "syscalls" | "exit" | "kill" | "fault" | "exec", Some(n))
             if (1..=MAX_THREADS + 1).contains(&n) =>
@@ -397,6 +400,77 @@ fn meeting(c: &mut Checks, n: usize) -> Option<[u64; MAX_THREADS + 1]> {
         t.join();
     }
     Some(core::array::from_fn(|i| CPU_OF[i].load(Ordering::SeqCst)))
+}
+
+// ---- ipc ----------------------------------------------------------------------------------------
+
+/// Calls that each process of the `ipc` case makes.
+const CALLS: u64 = 2000;
+/// Bytes that each of them copies: several pages.
+const CALL_LEN: usize = 16 * 1024;
+/// The operations of the `ipc` case: the server reads the call's buffer, or writes it.
+const OP_READ: u64 = 0;
+const OP_WRITE: u64 = 1;
+
+/// Threads of the `ipc` case that served all their calls.
+static SERVED: AtomicU32 = AtomicU32::new(0);
+
+/// Serves the [`CALLS`] calls of the other process of the `ipc` case.
+extern "C" fn serve_calls(_: u64) {
+    let mut buf = [0u8; CALL_LEN];
+    for _ in 0..CALLS {
+        let Ok(m) = sys::ipc_recv() else {
+            return;
+        };
+        let copied = if m.a == OP_READ {
+            sys::ipc_read(m.sender, 0, &mut buf)
+        } else {
+            sys::ipc_write(m.sender, 0, &buf)
+        };
+        let status = copied.map_or_else(|e| -e.0, |n| n as i64);
+        if sys::ipc_reply(m.sender, status).is_err() {
+            return;
+        }
+    }
+    SERVED.fetch_add(1, Ordering::SeqCst);
+}
+
+/// Serves the calls of task `other` in a thread, and calls it meanwhile; returns whether every
+/// call copied everything.
+fn call_and_serve(other: u64) -> bool {
+    let Ok(server) = spawn(serve_calls, 0) else {
+        return false;
+    };
+    let mut buf = [0u8; CALL_LEN];
+    let mut good = true;
+    for i in 0..CALLS {
+        let op = if i % 2 == 0 { OP_READ } else { OP_WRITE };
+        good &= sys::ipc_call(other, op, &mut buf) == Ok(CALL_LEN as u64);
+    }
+    server.join();
+    good && SERVED.load(Ordering::SeqCst) == 1
+}
+
+/// `ipc`: this process and a child call each other at the same time.
+fn ipc(c: &mut Checks) {
+    let parent = sys::task_self();
+    let Some(child) = fork_child(c, || {
+        // The message tells the parent the child's task.
+        if sys::ipc_send(parent, 0, 0).is_ok() && call_and_serve(parent) {
+            CHILD_OK
+        } else {
+            CHILD_FAILED
+        }
+    }) else {
+        return;
+    };
+    let good = sys::ipc_recv().is_ok_and(|m| call_and_serve(m.sender));
+    c.check(good, format_args!("{} calls to the child", CALLS));
+    let r = sys::waitpid(child as i64, 0);
+    c.check(
+        r == Ok((child, exited(CHILD_OK))),
+        format_args!("{} calls from the child: {:?}", CALLS, r),
+    );
 }
 
 // ---- thread-loop --------------------------------------------------------------------------------

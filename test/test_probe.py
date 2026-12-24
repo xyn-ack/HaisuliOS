@@ -97,6 +97,12 @@ def test_the_monotonic_clock_advances(sh):
     probe(sh, "clock")
 
 
+def test_ipc_copies_exactly_the_bytes_asked_for(sh):
+    # The kernel copies a page at a time, straight from the client's frames to the server's (or
+    # back): the pages of the two buffers need not end together.
+    probe(sh, "ipc-copy")
+
+
 def test_execve_keeps_and_resets_what_posix_says(sh):
     probe(sh, "exec")
 

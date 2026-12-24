@@ -6,28 +6,28 @@ Checks that leaving the shell makes init exit and the process server power the m
 from haisuli import Config
 
 
-def assert_powered_off(sh, wait_status):
+def assert_powered_off(sh):
     # The process server reports the end of init, and powers the machine off (QEMU's exit status
-    # depends on how: see haisuli.ARCHES).
-    sh.expect(f"[proc] pid 1 (init) exited (wait status {wait_status})\n")
-    sh.expect("[proc] init exited - shutting down\n")
+    # depends on how: see haisuli.ARCHES). It logs a wait status only if it is not 0.
+    log = sh.expect("[proc] init exited - shutting down\n")
+    assert "wait status" not in log, log
     assert sh.wait_exit() == Config.arch.power_off_status
 
 
 def test_exit_powers_off(sh):
     sh.send("exit\r")
-    assert_powered_off(sh, "0x0")
+    assert_powered_off(sh)
 
 
 def test_exit_after_other_commands(sh):
     assert sh.run("echo bye") == "bye\n"
     sh.send("exit\r")
-    assert_powered_off(sh, "0x0")
+    assert_powered_off(sh)
 
 
 def test_ctrl_d_on_an_empty_line_exits(sh):
     sh.send("\x04")
-    assert_powered_off(sh, "0x0")
+    assert_powered_off(sh)
 
 
 def test_ctrl_d_after_text_submits_the_line(sh):
@@ -36,4 +36,4 @@ def test_ctrl_d_after_text_submits_the_line(sh):
     sh.send("echo partial\x04")
     assert sh.expect("haisuli# ") == "echo partialpartial\nhaisuli# "
     sh.send("\x04")
-    assert_powered_off(sh, "0x0")
+    assert_powered_off(sh)

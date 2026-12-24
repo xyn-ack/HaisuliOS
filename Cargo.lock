@@ -42,6 +42,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "ipc_bench"
+version = "0.5.0"
+dependencies = [
+ "haisuli-rt",
+]
+
+[[package]]
 name = "mm"
 version = "0.5.0"
 dependencies = [

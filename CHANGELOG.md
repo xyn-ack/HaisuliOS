@@ -4,6 +4,23 @@ What changed in each version of HaisuliOS. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); the goals and the
 roadmap are in [TODO.md](TODO.md).
 
+## Unreleased
+
+### Added
+
+- `make bench`: a benchmark of IPC and the calls built on it (`/bin/ipc_bench`, run by
+  `test/bench_ipc.py`), in instructions per operation, or in time. `make check` holds every case to
+  `test/ipc_baseline.json`.
+
+### Changed
+
+- `ipc_read` and `ipc_write` copy straight from one task's frames to the other's, up to a page at a
+  time, instead of through a 256-byte buffer in the kernel. A call whose server reads 64 KiB takes
+  about 34,000 instructions instead of 161,000 on x86_64, one that reads 4 KiB 10,400 instead of
+  18,100.
+- The process server logs the end of a process only if its wait status is not 0: a signal, a fault
+  or an unsuccessful exit. The serial line made that line most of what a `fork` cost.
+
 ## 0.5.0
 
 Memory management moves out of the kernel into a user-space **memory server** (`user/mm`). The
