@@ -46,8 +46,9 @@ Boot order matters: the kernel starts `mm` (the first boot module) itself; `mm` 
 
 - `abi/src/lib.rs` is the single source of syscall numbers, errno values, IPC protocols and device descriptions, shared by kernel and user space. Linux-equivalent calls use each architecture's own Linux numbers (`per_arch!`); native calls are 0x1000 and up.
 - Process calls are *not* syscalls: `user/rt` turns `fork`, `exit`, `kill`, etc. into `ipc_call`s to the process server.
-- Memory calls and user page faults *are* kernel entries, which the kernel forwards to the memory server as IPC calls made on the thread's behalf (`ipc_args`).
+- Memory calls and user page faults *are* kernel entries, which the kernel forwards to the memory server as IPC calls made on the thread's behalf (the message carries the arguments, marked `FORWARDED`).
 - Terminal `read`/`write` are forwarded to the console server.
+- A message carries the first 64 bytes of the call's buffer (`Message::words`, `Message::bytes`); only longer requests need `ipc_read`. A server's loop makes its reply and receives the next message with `ipc_reply_recv` (`sys::ipc_next`).
 - A server can defer a reply indefinitely (`wait4`, `pause`, console `read`), so servers never block on a client. `proc` calls `mm`; `mm` must never call another server.
 - `fork` and `execve` span three parties: `proc` asks `mm` for an address space, then uses the kernel's `task_fork` / `task_exec`.
 

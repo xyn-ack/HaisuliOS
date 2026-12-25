@@ -416,8 +416,8 @@ The memory server loads every program but itself: it reads the ELF file (from th
 or a boot module), lays out the image, the heap, the stack and the arguments, and fills the
 pages that hold bytes of the file, and the arguments'. `mmap` (private anonymous memory, also at
 a fixed address), `munmap`, `mprotect` and `brk` are system calls with their Linux numbers, which
-the kernel forwards to it as calls that the thread makes: their arguments travel with the call
-(`ipc_args`). `fork` copies the pages of the parent that have memory into a new address space.
+the kernel forwards to it as calls that the thread makes: their arguments travel with the
+message. `fork` copies the pages of the parent that have memory into a new address space.
 The server is no POSIX process, and its own memory, which the kernel mapped when it started it,
 never faults.
 
@@ -504,7 +504,7 @@ are system calls, which the kernel forwards to the memory server (see *Memory*).
 | Nr     | Call                              | Notes                                                   |
 |--------|-----------------------------------|---------------------------------------------------------|
 | 0x1000 | `ipc_send(tid,a,b)`               | async; non-blocking; `-EAGAIN` if mailbox (8) is full   |
-| 0x1001 | `ipc_recv(&[u64;4])`              | blocking; `[sender, a, b, task]` (see below)            |
+| 0x1001 | `ipc_recv(&[u64;14])`             | blocking; `[sender, a, b, task, flags, space, data...]` (see below) |
 | 0x1002 | `ipc_call(tid,op,buf,len)`        | synchronous; blocks until the server replies            |
 | 0x1003 | `ipc_reply(client,status)`        | completes a received call; client gets `status`         |
 | 0x1004 | `ipc_read(client,off,dst,len)`    | copy from the client's call buffer (if the call allows) |
@@ -529,7 +529,7 @@ are system calls, which the kernel forwards to the memory server (see *Memory*).
 | 0x101A | `serial_write(buf,len)`           | privileged; raw bytes out of the serial line, in one piece (the console's output) |
 | 0x101B | `device_info(id,buf,len)`         | a `DeviceInfo`: what the device is, where its registers are, its IRQ line |
 | 0x101C | `device_grant(id)`                | privileged; the device's registers for a driver (see *Devices*) |
-| 0x101D | `ipc_args(client,&[u64;8])`       | the arguments of a received call that the kernel made on a thread's behalf |
+| 0x101E | `ipc_reply_recv(&[u64;14],client,status)` | `ipc_reply`, then `ipc_recv`                    |
 | 0x1020 | `vm_space_new(root)`              | memory server; a new, empty address space, named by its root frame |
 | 0x1021 | `vm_space_destroy(space,out,cap)` | memory server; takes an unused address space apart, lists the frames that came free |
 | 0x1022 | `vm_map(space,addr,frames,n,prot,spares)` | memory server; maps its frames (zeroed, with `VM_ZERO`); page tables from `spares` |
@@ -567,10 +567,21 @@ without replying, for as long as it likes. The console server does this for
 `read` until a full line has been typed, and the process server for `pause`
 and `wait4`. If a server exits, its clients' calls fail with `-EPIPE`. A call
 that the kernel makes on a thread's behalf (a forwarded memory system call)
-has no buffer; its arguments are what `ipc_args` reports.
+has no buffer; its message has the flag `FORWARDED` and carries the arguments.
 
-While a call is pending, the server can only reach the client's buffer
-through `ipc_read` / `ipc_write`, and the kernel limits even that to what the
+A message is 14 words (`abi::message`): the four above, the flags, for the
+memory manager the address space of the caller's task, and 64 bytes of data.
+For an explicit call, or a terminal `write`, the data is the start of the
+client's buffer, which the kernel copies when the client calls. So a small
+request, which is nearly every request to the servers, takes no `ipc_read`.
+A server usually ends one request and waits for the next with
+`ipc_reply_recv`, so such a request takes two system calls: the client's
+`ipc_call` and the server's `ipc_reply_recv`. If a signal interrupts the wait
+and its handler restarts the call, only the `ipc_recv` is made again: the
+client has its reply, and may have made another call since.
+
+While a call is pending, the server can only reach the rest of the client's
+buffer through `ipc_read` / `ipc_write`, and the kernel limits even that to what the
 call allows. An explicit `ipc_call` lets the server read and write the
 buffer. For the terminal `write` and `read` calls it forwards, the kernel
 lets the console server only *read* a `write()` buffer and only *write* a

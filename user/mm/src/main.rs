@@ -41,7 +41,7 @@ use haisuli_rt::abi::mman::{
     MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE, MAP_SHARED, PROT_EXEC, PROT_READ, PROT_WRITE, VM_DEVICE,
     VM_EXEC, VM_FLAGS, VM_SPARES, VM_USER, VM_WRITE, VM_ZERO,
 };
-use haisuli_rt::abi::{ipc_args, svc, ProgramImage, IMAGE_LEN, PROC_NAME_LEN};
+use haisuli_rt::abi::{message, svc, ProgramImage, IMAGE_LEN, PROC_NAME_LEN};
 use haisuli_rt::abi::{KMSG_SPACE_FREE, PID_KERNEL};
 use haisuli_rt::io::{BufWriter, Sink};
 use haisuli_rt::sys::{self, Message};
@@ -449,32 +449,31 @@ impl Server {
     // ---- Requests ------------------------------------------------------------------------------
 
     /// Handles one message: a request, or the kernel's report of a free address space.
-    fn serve(&mut self, bufs: &mut Buffers, m: Message) {
+    /// Returns the reply to make, if any: the client and its status.
+    fn serve(&mut self, bufs: &mut Buffers, m: &Message) -> Option<(u64, i64)> {
         if m.sender == PID_KERNEL {
             if m.a == KMSG_SPACE_FREE {
                 self.destroy(m.b);
             }
-            return;
+            return None;
         }
-        let client = m.sender;
         let status = match m.a {
             OP_FAULT | OP_MMAP | OP_MUNMAP | OP_MPROTECT | OP_BRK | OP_MAP_DEVICE => {
-                self.forwarded(client, m.a)
+                self.forwarded(m)
             }
             OP_LOAD | OP_FORK | OP_DROP if !self.is_process_server(m.task) => -EPERM,
-            OP_LOAD => self.load(bufs, client, m.b),
-            OP_FORK => self.fork(client),
-            OP_DROP => match read_word(client, 0) {
-                Ok(root) if self.space(root).is_some() => {
+            OP_LOAD => self.load(bufs, m),
+            OP_FORK => self.fork(m),
+            OP_DROP => match m.words() {
+                Some([root]) if self.space(root).is_some() => {
                     self.destroy(root);
                     0
                 }
-                Ok(_) => -EINVAL,
-                Err(e) => e,
+                _ => -EINVAL,
             },
             _ => -ENOSYS,
         };
-        let _ = sys::ipc_reply(client, status);
+        Some((m.sender, status))
     }
 
     /// Whether `task` is the process server, which alone asks for programs and copies.
@@ -487,18 +486,15 @@ impl Server {
 
     /// A call that the kernel made on a thread's behalf: a memory system call, a device's
     /// registers, a page fault.
-    fn forwarded(&mut self, client: u64, op: u64) -> i64 {
-        let Ok(args) = sys::ipc_args(client) else {
-            return -EINVAL;
-        };
-        if args[0] & ipc_args::FORWARDED == 0 {
+    fn forwarded(&mut self, m: &Message) -> i64 {
+        if m.flags & message::FORWARDED == 0 {
             return -EPERM; // Only the kernel makes these calls.
         }
-        let Some(i) = self.space(args[1]) else {
+        let Some(i) = self.space(m.space) else {
             return -EFAULT; // Not an address space the server built.
         };
-        let a = [args[2], args[3], args[4], args[5], args[6], args[7]];
-        match op {
+        let a = &m.data;
+        match m.a {
             OP_FAULT => self.fault(i, a[0], a[1]),
             OP_MMAP => self.mmap(i, a[0], a[1], a[2], a[3]),
             OP_MUNMAP => self.munmap(i, a[0], a[1]),
@@ -510,14 +506,12 @@ impl Server {
 
     /// `OP_LOAD`: builds the address space of the program that the argument block in the call
     /// buffer names.
-    fn load(&mut self, bufs: &mut Buffers, client: u64, len: u64) -> i64 {
-        let len = len as usize;
+    fn load(&mut self, bufs: &mut Buffers, m: &Message) -> i64 {
+        let (client, len) = (m.sender, m.b as usize);
         if len < LOAD_BLOCK || len - LOAD_BLOCK > ARG_MAX {
             return -EINVAL;
         }
-        let Ok(flags) = read_word(client, LOAD_FLAGS) else {
-            return -EINVAL;
-        };
+        let flags = m.data[LOAD_FLAGS / 8];
         let block = &mut bufs.block[..len - LOAD_BLOCK];
         match sys::ipc_read(client, LOAD_BLOCK, block) {
             Ok(n) if n == block.len() => {}
@@ -551,8 +545,8 @@ impl Server {
     }
 
     /// `OP_FORK`: copies the memory of the task in the call buffer into a new address space.
-    fn fork(&mut self, client: u64) -> i64 {
-        let Ok(task) = read_word(client, 0) else {
+    fn fork(&mut self, m: &Message) -> i64 {
+        let Some([task]) = m.words() else {
             return -EINVAL;
         };
         let Some(parent) = sys::task_space(task).ok().and_then(|root| self.space(root)) else {
@@ -567,7 +561,7 @@ impl Server {
             self.destroy(child_root);
             return e;
         }
-        if sys::ipc_write(client, 8, &child_root.to_ne_bytes()).is_err() {
+        if sys::ipc_write(m.sender, 8, &child_root.to_ne_bytes()).is_err() {
             self.destroy(child_root);
             return -EFAULT;
         }
@@ -904,16 +898,6 @@ fn runs_of(found: &[[u64; 2]], runs: &mut [(u64, usize)]) -> usize {
     r
 }
 
-/// The word at `offset` of `client`'s call buffer.
-fn read_word(client: u64, offset: usize) -> Result<u64, i64> {
-    let mut b = [0u8; 8];
-    match sys::ipc_read(client, offset, &mut b) {
-        Ok(8) => Ok(u64::from_ne_bytes(b)),
-        Ok(_) => Err(-EINVAL),
-        Err(e) => Err(-e.0),
-    }
-}
-
 fn main(_: haisuli_rt::StartInfo) -> i32 {
     let (server, bufs) = table::take();
     // The memory the kernel handed over.
@@ -936,9 +920,10 @@ fn main(_: haisuli_rt::StartInfo) -> i32 {
         server.frames.policy()
     ));
     server.start_boot_modules(bufs);
+    let mut reply = None;
     loop {
-        match sys::ipc_recv() {
-            Ok(m) => server.serve(bufs, m),
+        match sys::ipc_next(reply.take()) {
+            Ok(m) => reply = server.serve(bufs, &m),
             Err(e) => {
                 log(format_args!("[mm] ipc_recv failed: errno {}", e.0));
                 return 1;

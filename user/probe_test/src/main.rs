@@ -28,6 +28,10 @@
 //! - `clock`: the monotonic clock never goes back, and advances.
 //! - `ipc-copy`: `ipc_read` and `ipc_write` copy exactly the bytes asked for, wherever the two
 //!   buffers lie in their pages.
+//! - `ipc-message`: a message carries the start of the call's buffer and nothing else, and only
+//!   the kernel can make a call that looks forwarded.
+//! - `ipc-reply-recv`: an `ipc_reply_recv` that a `SA_RESTART` handler interrupts waits again, but
+//!   does not reply again.
 //! - `exec`: what `execve` keeps and what it resets, and that a failed `execve` returns.
 //! - `exec-loop N`: `N` `execve`s in a row: a leak would run out of memory.
 
@@ -44,9 +48,10 @@ use haisuli_rt::abi::fcntl::{AT_FDCWD, O_CREAT, O_DIRECTORY, O_RDONLY, O_RDWR, O
 use haisuli_rt::abi::signal::{
     bit, NSIG, SA_RESTART, SIGHUP, SIGSEGV, SIGTERM, SIGUSR1, SIGUSR2, SIG_BLOCK, SIG_SETMASK,
 };
-use haisuli_rt::abi::{device, proc_state, ProcInfo, Termination};
+use haisuli_rt::abi::{device, message, mm, proc_state, svc, ProcInfo, Termination};
 use haisuli_rt::println;
 use haisuli_rt::sys::{self, Errno, SigHandler, WaitStatus};
+use haisuli_rt::thread;
 
 haisuli_rt::entry!(main);
 
@@ -144,6 +149,8 @@ fn main(info: haisuli_rt::StartInfo) -> i32 {
         "devices" => devices(&mut c),
         "clock" => clock(&mut c),
         "ipc-copy" => ipc_copy(&mut c),
+        "ipc-message" => ipc_message(&mut c),
+        "ipc-reply-recv" => ipc_reply_recv(&mut c),
         "exec" => exec(&mut c),
         "exec-stage2" => exec_stage2(&mut c, info),
         "exec-loop" => {
@@ -374,6 +381,168 @@ fn copy_server(client: u64) -> i32 {
         }
     }
     CHILD_OK
+}
+
+/// The buffer lengths of `ipc-message`, around a word, the data of a message and beyond.
+const MESSAGE_LENS: [usize; 9] = [0, 1, 7, 8, 9, 63, 64, 65, 200];
+
+/// `ipc-message`: a child checks the message of a call with each of [`MESSAGE_LENS`] bytes.
+fn ipc_message(c: &mut Checks) {
+    let me = sys::task_self();
+    let Some(child) = fork_child(c, || message_server(me)) else {
+        return;
+    };
+    let server = match sys::ipc_recv() {
+        Ok(m) => {
+            let expected = (m.task, 7, 9, 0, 0, [0; message::DATA_WORDS]);
+            c.check(
+                (m.sender, m.a, m.b, m.flags, m.space, m.data) == expected,
+                format_args!("a notification is two words: {:?}", m),
+            );
+            m.sender
+        }
+        Err(e) => return c.check(false, format_args!("the server is ready: errno {}", e.0)),
+    };
+    for (i, &len) in MESSAGE_LENS.iter().enumerate() {
+        // At the end of a page, and across it.
+        let mut pages = Pages([UNTOUCHED; COPY_BUF]);
+        let start = PAGE - len / 2;
+        for (j, b) in pages.0[start..start + len].iter_mut().enumerate() {
+            *b = pattern(j + 1);
+        }
+        let r = sys::ipc_call(server, i as u64, &mut pages.0[start..start + len]);
+        c.check(
+            r == Ok(len as u64),
+            format_args!("the message of {} bytes: {:?}", len, r),
+        );
+    }
+    let r = sys::waitpid(child as i64, 0);
+    c.check(
+        r == Ok((child, exited(CHILD_OK))),
+        format_args!("the server served every call: {:?}", r),
+    );
+    let r = sys::svc_lookup(svc::MM)
+        .and_then(|server| sys::ipc_call(server, mm::OP_FAULT, &mut [0xFF; message::DATA_LEN]));
+    c.check(
+        r == Err(Errno(EPERM)),
+        format_args!("a page fault that the kernel did not report: {:?}", r),
+    );
+}
+
+/// The server of [`ipc_message`], for the client task `client`: replies with the length of the
+/// buffer, or `-EIO` if the message is not right.
+fn message_server(client: u64) -> i32 {
+    if sys::ipc_send(client, 7, 9).is_err() {
+        return CHILD_FAILED;
+    }
+    let mut reply = None;
+    for (i, &len) in MESSAGE_LENS.iter().enumerate() {
+        let Ok(m) = sys::ipc_next(reply.take()) else {
+            return CHILD_FAILED;
+        };
+        let data = m
+            .bytes()
+            .iter()
+            .enumerate()
+            .all(|(j, &b)| b == if j < len { pattern(j + 1) } else { 0 });
+        let good = (m.a, m.b, m.task) == (i as u64, len as u64, client)
+            && (m.flags, m.space) == (0, 0)
+            && data;
+        reply = Some((m.sender, if good { len as i64 } else { -EIO }));
+    }
+    match reply {
+        Some((client, status)) if sys::ipc_reply(client, status).is_ok() => CHILD_OK,
+        _ => CHILD_FAILED,
+    }
+}
+
+/// How far the server of `ipc-reply-recv` has got: its first thread is in the handler, and its
+/// second thread has received a call.
+static IN_HANDLER: AtomicU32 = AtomicU32::new(0);
+static SECOND_CALL: AtomicU32 = AtomicU32::new(0);
+
+/// Lets others run until `flag` is set (or [`PATIENCE`] runs out).
+fn wait_for(flag: &AtomicU32) {
+    for _ in 0..PATIENCE {
+        if flag.load(Ordering::SeqCst) != 0 {
+            return;
+        }
+        sys::sched_yield();
+    }
+}
+
+/// `ipc-reply-recv`: the server's first thread replies to the first call and waits. A signal
+/// interrupts it, and while its handler runs, the second thread receives the same client's second
+/// call. If the first thread's `ipc_reply_recv` were made again as it was, it would complete that
+/// call with the first one's status.
+fn ipc_reply_recv(c: &mut Checks) {
+    let me = sys::task_self();
+    let Some(child) = fork_child(c, || reply_recv_server(me)) else {
+        return;
+    };
+    let server = match sys::ipc_recv() {
+        Ok(m) => m.sender,
+        Err(e) => return c.check(false, format_args!("the server is ready: errno {}", e.0)),
+    };
+    let r = sys::ipc_call(server, 1, &mut []);
+    c.check(r == Ok(1), format_args!("the first call: {:?}", r));
+    yield_a_while(); // Until the server waits again.
+    let r = sys::kill(child as i64, SIGUSR1);
+    c.check(r.is_ok(), format_args!("signal the server: {:?}", r));
+    let r = sys::ipc_call(server, 2, &mut []);
+    c.check(
+        r == Ok(2),
+        format_args!("the second call gets its own reply: {:?}", r),
+    );
+    let r = sys::ipc_call(server, 3, &mut []);
+    c.check(
+        r == Ok(3),
+        format_args!("the interrupted thread receives again: {:?}", r),
+    );
+    let r = sys::waitpid(child as i64, 0);
+    c.check(
+        r == Ok((child, exited(CHILD_OK))),
+        format_args!("the server served every call: {:?}", r),
+    );
+}
+
+/// The server of [`ipc_reply_recv`], for the client task `client`: replies with each call's
+/// operation.
+fn reply_recv_server(client: u64) -> i32 {
+    extern "C" fn handler(sig: i32) {
+        on_signal(sig);
+        IN_HANDLER.store(1, Ordering::SeqCst);
+        wait_for(&SECOND_CALL);
+    }
+    extern "C" fn second_thread(_: u64) {
+        wait_for(&IN_HANDLER);
+        if let Ok(m) = sys::ipc_recv() {
+            SECOND_CALL.store(1, Ordering::SeqCst);
+            // The first thread leaves its handler and waits again meanwhile.
+            for _ in 0..10 {
+                yield_a_while();
+            }
+            let _ = sys::ipc_reply(m.sender, m.a as i64);
+        }
+    }
+    if sys::sigaction(SIGUSR1, SigHandler::Catch(handler), SA_RESTART, 0).is_err() {
+        return CHILD_FAILED;
+    }
+    let Ok(second) = thread::spawn(second_thread, 0) else {
+        return CHILD_FAILED;
+    };
+    if sys::ipc_send(client, 0, 0).is_err() {
+        return CHILD_FAILED;
+    }
+    let served = sys::ipc_recv()
+        .and_then(|m| sys::ipc_reply_recv(m.sender, m.a as i64))
+        .and_then(|m| sys::ipc_reply(m.sender, m.a as i64).map(|_| m.a));
+    second.join();
+    if served == Ok(3) && caught(SIGUSR1) == 1 {
+        CHILD_OK
+    } else {
+        CHILD_FAILED
+    }
 }
 
 /// `fault`: a page fault in a child.

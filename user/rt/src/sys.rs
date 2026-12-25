@@ -23,7 +23,7 @@ use crate::abi::proc::*;
 use crate::abi::signal::{SA_RESTORER, SIG_DFL, SIG_IGN};
 use crate::abi::time::{CLOCK_MONOTONIC, NSEC_PER_SEC, TIMESPEC_LEN};
 use crate::abi::{
-    exec, ipc_args, nr, svc, upcall, ProcInfo, TaskInfo, PROC_INFO_LEN, TASK_INFO_LEN,
+    exec, message, nr, svc, upcall, ProcInfo, TaskInfo, PROC_INFO_LEN, TASK_INFO_LEN,
 };
 use crate::abi::{ProgramImage, IMAGE_LEN, PROC_NAME_LEN};
 use crate::arch;
@@ -125,7 +125,13 @@ enum Sys<'a> {
         a: u64,
         b: u64,
     },
+    /// The kernel fills in the message, as for `IpcReplyRecv`.
     IpcRecv(&'a mut Message),
+    IpcReplyRecv {
+        out: &'a mut Message,
+        client: u64,
+        status: i64,
+    },
     /// The server may read and write `buf` until it replies.
     IpcCall {
         dest: u64,
@@ -145,11 +151,6 @@ enum Sys<'a> {
         client: u64,
         offset: usize,
         src: &'a [u8],
-    },
-    /// The kernel fills `out`.
-    IpcArgs {
-        client: u64,
-        out: &'a mut [u8; ipc_args::WORDS * 8],
     },
     IrqBind(u64),
     IrqAck(u64),
@@ -315,6 +316,14 @@ fn invoke(call: Sys<'_>) -> i64 {
         Sys::Brk(addr) => (nr::BRK, [addr, 0, 0, 0, 0, 0]),
         Sys::IpcSend { dest, a, b } => (nr::IPC_SEND, [dest, a, b, 0, 0, 0]),
         Sys::IpcRecv(m) => (nr::IPC_RECV, [m as *mut Message as u64, 0, 0, 0, 0, 0]),
+        Sys::IpcReplyRecv {
+            out,
+            client,
+            status,
+        } => (
+            nr::IPC_REPLY_RECV,
+            [out as *mut Message as u64, client, status as u64, 0, 0, 0],
+        ),
         Sys::IpcCall { dest, op, buf } => {
             let (p, l) = rw(buf);
             (nr::IPC_CALL, [dest, op, p, l, 0, 0])
@@ -375,9 +384,6 @@ fn invoke(call: Sys<'_>) -> i64 {
             (nr::DEVICE_INFO, [device, p, l, 0, 0, 0])
         }
         Sys::DeviceGrant(device) => (nr::DEVICE_GRANT, [device, 0, 0, 0, 0, 0]),
-        Sys::IpcArgs { client, out } => {
-            (nr::IPC_ARGS, [client, out.as_mut_ptr() as u64, 0, 0, 0, 0])
-        }
         Sys::VmSpaceNew(root) => (nr::VM_SPACE_NEW, [root, 0, 0, 0, 0, 0]),
         Sys::VmSpaceDestroy { space, out } => (
             nr::VM_SPACE_DESTROY,
@@ -902,7 +908,7 @@ pub fn brk(addr: u64) -> u64 {
 
 // ---- IPC ----
 
-/// A received message: `[sender, a, b, task]`.
+/// A received message (see [`crate::abi::message`]).
 ///
 /// For a call, `a` is the operation and `b` the length of the client's buffer.
 #[derive(Clone, Copy, Debug, Default)]
@@ -917,6 +923,31 @@ pub struct Message {
     pub b: u64,
     /// The sender's task (for a call, the calling thread's; 0 for the kernel).
     pub task: u64,
+    /// [`FORWARDED`](message::FORWARDED), or 0.
+    pub flags: u64,
+    /// For the memory server, the address space of the caller's task.
+    pub space: u64,
+    /// The start of the client's buffer (as native-endian words), or a forwarded call's arguments.
+    pub data: [u64; message::DATA_WORDS],
+}
+const _: () = assert!(size_of::<Message>() == message::WORDS * 8);
+
+impl Message {
+    /// The first `N` words of the call's buffer, or `None` if it is shorter.
+    pub fn words<const N: usize>(&self) -> Option<[u64; N]> {
+        const { assert!(N <= message::DATA_WORDS, "more than a message carries") };
+        (self.b >= N as u64 * 8).then(|| core::array::from_fn(|i| self.data[i]))
+    }
+
+    /// The first bytes of the call's buffer: all of it, if [`b`](Self::b) says that it is no
+    /// longer.
+    pub fn bytes(&self) -> [u8; message::DATA_LEN] {
+        let mut bytes = [0; message::DATA_LEN];
+        for (b, w) in bytes.as_chunks_mut::<8>().0.iter_mut().zip(self.data) {
+            *b = w.to_ne_bytes();
+        }
+        bytes
+    }
 }
 
 /// Sends the asynchronous notification `[a, b]` to `dest`.
@@ -928,6 +959,28 @@ pub fn ipc_send(dest: u64, a: u64, b: u64) -> Result<()> {
 pub fn ipc_recv() -> Result<Message> {
     let mut m = Message::default();
     check(invoke(Sys::IpcRecv(&mut m))).map(|_| m)
+}
+
+/// [`ipc_reply`]s to `client`, then waits for the next message, in one system call.
+///
+/// If the client is gone, the reply is dropped.
+pub fn ipc_reply_recv(client: u64, status: i64) -> Result<Message> {
+    let mut m = Message::default();
+    check(invoke(Sys::IpcReplyRecv {
+        out: &mut m,
+        client,
+        status,
+    }))
+    .map(|_| m)
+}
+
+/// Waits for the next message, after the reply `(client, status)` to the last one, if there is
+/// one to make: the step from one request to the next in a server's loop.
+pub fn ipc_next(reply: Option<(u64, i64)>) -> Result<Message> {
+    match reply {
+        Some((client, status)) => ipc_reply_recv(client, status),
+        None => ipc_recv(),
+    }
 }
 
 /// Sends a synchronous request to `dest` and returns the reply status.
@@ -962,20 +1015,6 @@ pub fn ipc_write(client: u64, offset: usize, src: &[u8]) -> Result<usize> {
         src,
     }))
     .map(|n| n as usize)
-}
-
-/// The arguments of `client`'s pending call: see [`crate::abi::ipc_args`].
-pub fn ipc_args(client: u64) -> Result<[u64; ipc_args::WORDS]> {
-    let mut out = [0u8; ipc_args::WORDS * 8];
-    check(invoke(Sys::IpcArgs {
-        client,
-        out: &mut out,
-    }))?;
-    let mut words = [0u64; ipc_args::WORDS];
-    for (w, b) in words.iter_mut().zip(out.as_chunks::<8>().0) {
-        *w = u64::from_ne_bytes(*b);
-    }
-    Ok(words)
 }
 
 // ---- Drivers and services ----

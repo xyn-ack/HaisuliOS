@@ -63,7 +63,7 @@ pub(crate) extern "C" fn syscall_dispatch(f: &mut UserContext) {
         nr::IPC_REPLY => task::ipc_reply(a0, a1),
         nr::IPC_READ => task::ipc_transfer(a0, a1, a2, a3, false),
         nr::IPC_WRITE => task::ipc_transfer(a0, a1, a2, a3, true),
-        nr::IPC_ARGS => task::ipc_args(a0, a1),
+        nr::IPC_REPLY_RECV => task::ipc_reply_recv(a0, a1, a2),
         nr::IRQ_BIND => irq::bind(a0),
         nr::IRQ_ACK => irq::ack(a0),
         nr::SVC_REGISTER => task::svc_register(a0),

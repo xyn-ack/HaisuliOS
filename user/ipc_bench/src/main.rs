@@ -11,7 +11,8 @@
 //! - `syscall`: `gettid`, a system call that does next to nothing.
 //! - `call N`: a call to another task, which replies at once and does not touch the call's buffer
 //!   of `N` bytes. What a call costs however its data travels.
-//! - `read N`: the same, but the server first copies the `N` bytes with `ipc_read`.
+//! - `read N`: the same, but the server first gets the `N` bytes: they come with the message if
+//!   they fit ([`DATA_LEN`]), or else it copies them with `ipc_read`.
 //! - `write N`: the same, with `ipc_write`: the server answers with `N` bytes.
 //! - `getpid`: a request without data to the process server.
 //! - `sigprocmask`: a request with a few words each way to the process server.
@@ -31,6 +32,7 @@
 
 use core::sync::atomic::{AtomicU64, Ordering};
 use haisuli_rt::abi::errno::{ECHILD, EINVAL, EIO};
+use haisuli_rt::abi::message::DATA_LEN;
 use haisuli_rt::abi::mman::{MAP_ANONYMOUS, MAP_PRIVATE, PROT_READ, PROT_WRITE};
 use haisuli_rt::abi::signal::SIG_BLOCK;
 use haisuli_rt::println;
@@ -173,24 +175,27 @@ fn serve(client: u64) -> i32 {
     if sys::ipc_send(client, 0, 0).is_err() {
         return 1;
     }
+    let mut reply = None;
     loop {
-        let Ok(m) = sys::ipc_recv() else {
+        let Ok(m) = sys::ipc_next(reply.take()) else {
             return 1;
         };
         let len = (m.b as usize).min(MAX_LEN);
         let done = match m.a {
             OP_CALL | OP_STOP => Ok(len),
+            OP_READ if len <= DATA_LEN => {
+                buf[..len].copy_from_slice(&m.bytes()[..len]);
+                Ok(len)
+            }
             OP_READ => sys::ipc_read(m.sender, 0, &mut buf[..len]),
             OP_WRITE => sys::ipc_write(m.sender, 0, &buf[..len]),
             _ => Err(Errno(EINVAL)),
         };
         let status = done.map_or_else(|e| -e.0, |n| n as i64);
-        if sys::ipc_reply(m.sender, status).is_err() {
-            return 1;
-        }
         if m.a == OP_STOP {
-            return 0;
+            return i32::from(sys::ipc_reply(m.sender, status).is_err());
         }
+        reply = Some((m.sender, status));
     }
 }
 

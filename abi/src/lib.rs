@@ -146,10 +146,7 @@ pub mod nr {
 
     /// `(dest, word0, word1)`: sends an asynchronous, non-blocking notification to task `dest`.
     pub const IPC_SEND: u64 = 0x1000;
-    /// `(*mut [u64; 4])`: waits for a message and fills in `[sender, word0, word1, task]`.
-    ///
-    /// For a call, `sender` is the calling thread (the one to reply to) and `task` its task; for
-    /// a notification both are the sending task (0 for the kernel).
+    /// `(*mut [u64; message::WORDS])`: waits for a [`message`](super::message) and stores it.
     pub const IPC_RECV: u64 = 0x1001;
     /// `(dest, op, buf, len)`: sends a synchronous request to task `dest`.
     ///
@@ -164,7 +161,8 @@ pub mod nr {
     /// `(client, offset, dst, len)`: copies from the client's call buffer.
     ///
     /// Fails with `-EACCES` if the call does not let the server read the buffer
-    /// (see [`console`](super::console)).
+    /// (see [`console`](super::console)). The buffer's first bytes come with the message
+    /// ([`message::DATA_LEN`](super::message::DATA_LEN)): this call is for longer ones.
     pub const IPC_READ: u64 = 0x1004;
     /// `(client, offset, src, len)`: copies into the client's call buffer.
     ///
@@ -260,9 +258,12 @@ pub mod nr {
     /// `-ENODEV` if the machine has no such device. The memory server picks where memory-mapped
     /// registers go ([`mm::OP_MAP_DEVICE`](super::mm::OP_MAP_DEVICE)).
     pub const DEVICE_GRANT: u64 = 0x101C;
-    /// `(client, out)`: writes the [`ipc_args`](super::ipc_args) of thread `client`'s pending
-    /// call, which the caller has received, to `out` ([`WORDS`](super::ipc_args::WORDS) words).
-    pub const IPC_ARGS: u64 = 0x101D;
+    /// `(*mut [u64; message::WORDS], client, status)`: [`IPC_REPLY`] to `client`, then
+    /// [`IPC_RECV`], in one call: what a server does between two requests.
+    ///
+    /// A reply that nobody waits for any more (the client is gone) is dropped; the call only
+    /// reports errors of the receiving half. Only `-EFAULT` may mean that no reply was made.
+    pub const IPC_REPLY_RECV: u64 = 0x101E;
 
     // The memory server's mechanisms. Only the memory server may make these calls (`-EPERM`
     // for anyone else). An address space is named by its root page table's frame; frames are
@@ -622,17 +623,30 @@ impl ProgramImage {
     }
 }
 
-/// The arguments of a pending call, which [`nr::IPC_ARGS`] reports: `[flags, space, a0, a1, a2,
-/// a3, a4, a5]`.
+/// A message, as [`nr::IPC_RECV`] and [`nr::IPC_REPLY_RECV`] store it: `[sender, word0, word1,
+/// task, flags, space]`, then [`DATA_WORDS`](message::DATA_WORDS) words of data.
 ///
-/// A call that a thread makes with [`nr::IPC_CALL`] has none (all 0). The calls that the kernel
-/// makes on a thread's behalf (a forwarded system call, a page fault) have
-/// [`FORWARDED`](ipc_args::FORWARDED) set, and carry their arguments. For the memory server,
-/// `space` is the address space of the caller's task.
-pub mod ipc_args {
-    /// Words that [`IPC_ARGS`](super::nr::IPC_ARGS) writes.
-    pub const WORDS: usize = 8;
-    /// The kernel made the call on the thread's behalf.
+/// - A notification: `sender` and `task` are the sending task (0 for the kernel), and the rest
+///   after `task` is 0.
+/// - A call that a thread makes with [`nr::IPC_CALL`]: `sender` is the calling thread (the one to
+///   reply to), `task` its task, `word0` the operation and `word1` the length of its buffer. The
+///   data is the start of that buffer as it was when the thread called, with zeros after its end;
+///   it is all 0 if the server may not read the buffer.
+/// - A call that the kernel makes on a thread's behalf (a forwarded system call, a page fault)
+///   has [`FORWARDED`](message::FORWARDED) set in `flags`, and its six arguments as the data. The
+///   terminal's `read` and `write` do have a buffer, and are not marked.
+///
+/// For the memory server, `space` is the address space of the caller's task; 0 for others.
+pub mod message {
+    /// Words before the data.
+    pub const HEADER_WORDS: usize = 6;
+    /// Words of data.
+    pub const DATA_WORDS: usize = 8;
+    /// Bytes of data: a request that fits needs no [`IPC_READ`](super::nr::IPC_READ).
+    pub const DATA_LEN: usize = DATA_WORDS * 8;
+    /// Words in a message.
+    pub const WORDS: usize = HEADER_WORDS + DATA_WORDS;
+    /// Flag: the kernel made the call on the thread's behalf.
     pub const FORWARDED: u64 = 1;
 }
 
@@ -1420,9 +1434,9 @@ pub mod proc {
 /// Two kinds of requests come to it:
 ///
 /// - Calls that the kernel makes on a thread's behalf, marked
-///   [`FORWARDED`](ipc_args::FORWARDED): a page fault ([`OP_FAULT`](mm::OP_FAULT)), the
+///   [`FORWARDED`](message::FORWARDED): a page fault ([`OP_FAULT`](mm::OP_FAULT)), the
 ///   memory system calls ([`OP_MMAP`](mm::OP_MMAP), ...) and the mapping of a granted device's
-///   registers. Their arguments are the call's [`ipc_args`], with the address space of the
+///   registers. Their arguments come with the [`message`], and so does the address space of the
 ///   caller's task; the reply is the system call's result. A fault is resolved (0: the thread
 ///   makes the access again) or not (negative: the kernel ends the task, which the process
 ///   server reports as `SIGSEGV`).

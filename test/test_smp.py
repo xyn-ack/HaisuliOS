@@ -60,7 +60,8 @@ JOB_NOTICE = re.compile(r"^\n?\[\d+\][+-]? *[^\d\s][^\n]*\n", re.M)
 SPINNING = "smp_test: spinning\n"
 
 # The `probe_test` cases that do not depend on the order in which tasks run (see above).
-ORDER_INDEPENDENT_PROBES = ("restart", "eintr", "fault", "task-exit", "two-signals", "exec")
+ORDER_INDEPENDENT_PROBES = ("restart", "eintr", "fault", "task-exit", "two-signals", "ipc-message",
+                            "exec")
 
 
 class Job:

@@ -37,7 +37,8 @@ use haisuli_rt::abi::device::{CONSOLE, NO_IRQ};
 use haisuli_rt::abi::errno::{EAGAIN, EFAULT, EINVAL, ENODEV, ENOSYS};
 use haisuli_rt::abi::signal::SIGINT;
 use haisuli_rt::abi::{svc, KMSG_IRQ, PID_KERNEL};
-use haisuli_rt::{device, sys};
+use haisuli_rt::device;
+use haisuli_rt::sys::{self, Message};
 
 haisuli_rt::entry!(main);
 
@@ -426,18 +427,13 @@ impl Tty {
         }
     }
 
-    /// OP_SET_FG_PGRP: take the process group from the client's buffer.
-    fn set_fg_pgrp(&mut self, client: u64) {
-        let mut buf = [0u8; 8];
-        let status = match sys::ipc_read(client, 0, &mut buf) {
-            Ok(8) => {
-                self.fg_pgrp = u64::from_ne_bytes(buf);
-                0
-            }
-            Ok(_) => -EINVAL,
-            Err(e) => -e.0,
+    /// OP_SET_FG_PGRP: take the process group from the request; returns the reply.
+    fn set_fg_pgrp(&mut self, m: &Message) -> i64 {
+        let Some([pgrp]) = m.words() else {
+            return -EINVAL;
         };
-        let _ = sys::ipc_reply(client, status);
+        self.fg_pgrp = pgrp;
+        0
     }
 
     fn read_request(&mut self, client: u64, capacity: usize) {
@@ -502,8 +498,15 @@ impl Tty {
     }
 }
 
-/// OP_WRITE: copy the client's buffer out in chunks and send it to the UART.
-fn write_request(client: u64, len: usize) {
+/// OP_WRITE: send the client's buffer to the UART; returns the reply.
+///
+/// A short one came with the message; a longer one is copied out in chunks.
+fn write_request(m: &Message) -> i64 {
+    let (client, len) = (m.sender, m.b as usize);
+    if let Some(bytes) = m.bytes().get(..len) {
+        output::write(bytes);
+        return len as i64;
+    }
     let mut chunk = [0u8; 256];
     let mut done = 0;
     let mut status = 0;
@@ -520,7 +523,11 @@ fn write_request(client: u64, len: usize) {
             }
         }
     }
-    let _ = sys::ipc_reply(client, if done > 0 { done as i64 } else { status });
+    if done > 0 {
+        done as i64
+    } else {
+        status
+    }
 }
 
 fn fail(what: &str, e: sys::Errno) -> i32 {
@@ -566,27 +573,32 @@ fn main(_: haisuli_rt::StartInfo) -> i32 {
     while let Some(b) = uart.read_byte() {
         tty.input(b);
     }
+    let mut reply = None;
     loop {
-        let m = match sys::ipc_recv() {
+        let m = match sys::ipc_next(reply.take()) {
             Ok(m) => m,
             Err(e) => return fail("ipc_recv", e),
         };
-        match (m.sender, m.a) {
+        let status = match (m.sender, m.a) {
             (PID_KERNEL, KMSG_IRQ) => {
                 while let Some(b) = uart.read_byte() {
                     tty.input(b);
                 }
                 let _ = sys::irq_ack(info.irq);
+                continue;
             }
-            (PID_KERNEL, _) => {}
-            (client, OP_WRITE) => write_request(client, m.b as usize),
-            (client, OP_READ) => tty.read_request(client, m.b as usize),
-            (client, OP_SET_FG_PGRP) => tty.set_fg_pgrp(client),
+            (PID_KERNEL, _) => continue,
+            (client, OP_READ) => {
+                // It replies itself, once there is a line.
+                tty.read_request(client, m.b as usize);
+                continue;
+            }
+            (_, OP_WRITE) => write_request(&m),
+            (_, OP_SET_FG_PGRP) => tty.set_fg_pgrp(&m),
             // Unknown request (or a stray notification, for which the reply
-            // simply fails).
-            (client, _) => {
-                let _ = sys::ipc_reply(client, -ENOSYS);
-            }
-        }
+            // is simply dropped).
+            _ => -ENOSYS,
+        };
+        reply = Some((m.sender, status));
     }
 }

@@ -38,7 +38,9 @@
 //!   buffering, and a server can defer a reply (e.g. a console `read` until a line has been typed)
 //!   without blocking itself. Every thread has at most one call outstanding, so callers simply
 //!   queue in the thread table. Calls are addressed to tasks; any thread of the server may
-//!   receive them, and replies go to the calling thread.
+//!   receive them, and replies go to the calling thread. The first bytes of the buffer travel
+//!   with the message, so that the server of a small request need not fetch them, and a server
+//!   replies and waits for the next request in one system call ([`ipc_reply_recv`]).
 //!
 //! The kernel knows nothing about POSIX processes. Process ids, parents and children, exit
 //! statuses, process groups, sessions and signals are the business of the process server, which
@@ -56,7 +58,7 @@
 //! back once nothing uses it any more (a kernel notification, [`KMSG_SPACE_FREE`]). The kernel
 //! forwards it the memory system calls (`mmap`, ...) as calls that a thread makes: a call the
 //! kernel makes on a thread's behalf ([`forward`]) carries the system call's arguments, which the
-//! server fetches with [`ipc_args`].
+//! server gets with the message.
 //!
 //! All scheduler state lives in one `Table` behind a [`Lock`]. Functions take it for short,
 //! explicit scopes and always release it before switching context or idling.
@@ -77,7 +79,7 @@ use haisuli_abi::clone::THREAD_FLAGS;
 use haisuli_abi::errno::*;
 use haisuli_abi::exec;
 use haisuli_abi::fcntl::{AT_FDCWD, F_DUPFD, F_GETFD, OPEN_MAX};
-use haisuli_abi::{ipc_args, svc, task_state, upcall, TaskInfo, TASK_INFO_LEN};
+use haisuli_abi::{message, nr, svc, task_state, upcall, TaskInfo, TASK_INFO_LEN};
 use haisuli_abi::{ProgramImage, IMAGE_LEN};
 use haisuli_abi::{KMSG_IRQ, KMSG_SPACE_FREE, KMSG_TASK_EXIT, KMSG_TASK_FAULT, PID_KERNEL};
 
@@ -192,13 +194,13 @@ struct Call {
     result: i64,
     /// Whether an upcall may interrupt the call (a terminal `read`).
     interruptible: bool,
-    /// Whether the kernel made the call on the thread's behalf ([`forward`]), with `args`.
+    /// Whether the kernel made the call on the thread's behalf ([`forward`]).
     forwarded: bool,
-    /// The address space of the caller's task when it called (which [`ipc_args`] reports to
-    /// the memory manager).
+    /// The address space of the caller's task when it called (which the memory manager learns
+    /// with the message).
     space: AddressSpace,
-    /// The arguments of a forwarded call (see [`ipc_args`]).
-    args: [u64; 6],
+    /// What the message carries: a forwarded call's arguments, or the start of the buffer.
+    data: [u64; message::DATA_WORDS],
 }
 
 /// A thread: an execution context in a task.
@@ -239,7 +241,7 @@ impl Thread {
             interruptible: false,
             forwarded: false,
             space: AddressSpace::NONE,
-            args: [0; 6],
+            data: [0; message::DATA_WORDS],
         },
     };
 
@@ -662,6 +664,14 @@ impl Table {
         } else {
             Err(-EINVAL)
         }
+    }
+
+    /// Completes the received call from thread `client`, which gets `status`.
+    fn complete_call(&mut self, client: u64, status: u64) -> Result<(), i64> {
+        let slot = self.received_call(client)?;
+        self.threads[slot].call.result = status as i64;
+        self.make_ready_later(slot);
+        Ok(())
     }
 
     /// The online CPUs, one bit each.
@@ -1925,8 +1935,12 @@ pub(crate) fn return_to_user(f: &mut UserContext, nr: Option<u64>) {
     };
     if let Some(nr) = nr {
         if f.returned() == -EINTR && up.restart {
-            // So that returning from the handler makes the call again.
-            f.restart_syscall(nr);
+            // So that returning from the handler makes the call again. A reply is made only once:
+            // its client may have made another call since, which is not the one to complete.
+            f.restart_syscall(match nr {
+                nr::IPC_REPLY_RECV => nr::IPC_RECV, // It has the same first argument.
+                nr => nr,
+            });
         }
     }
     let frame = Frame::new(&up, f);
@@ -1959,7 +1973,7 @@ pub(crate) fn rt_sigreturn(f: &mut UserContext) -> i64 {
 
 /// Makes the memory manager's operation `op` with `args` on the running thread's behalf (a
 /// memory system call, the mapping of a device's registers, a page fault), as a call that the
-/// thread makes ([`ipc_args`] has `args`); the thread waits for the reply, which is the result.
+/// thread makes (its message carries `args`); the thread waits for the reply, which is the result.
 ///
 /// `-ENOSYS` before there is a memory manager, and `-EDEADLK` from the memory manager itself.
 pub(crate) fn forward(op: u64, args: [u64; 6]) -> i64 {
@@ -1999,10 +2013,14 @@ pub(crate) fn page_fault(addr: u64, access: u64) -> bool {
 /// buffer, without any lock held (it may wait for the memory manager). A page may still go
 /// before the copy (another thread may unmap it): then the copy fails with `-EFAULT`.
 pub(crate) fn user_buffer(ptr: u64, len: u64, write: bool) -> bool {
+    user_buffer_in(current_space(), ptr, len, write)
+}
+
+/// [`user_buffer`], for a caller that knows the running task's address space already.
+fn user_buffer_in(space: AddressSpace, ptr: u64, len: u64, write: bool) -> bool {
     let Some(end) = ptr.checked_add(len) else {
         return false;
     };
-    let space = current_space();
     let access = if write {
         haisuli_abi::mm::FAULT_WRITE
     } else {
@@ -2127,22 +2145,47 @@ pub(crate) fn irq_notify(tid: u64, line: u64) {
     }
 }
 
-/// Bytes of what `ipc_recv` writes: `[sender, word0, word1, task]`.
-const RECV_LEN: usize = 4 * 8;
+/// A message, as `ipc_recv` writes it (see [`haisuli_abi::message`]).
+type Message = [u64; message::WORDS];
 
-/// Waits for the next message and writes `[sender, word0, word1, task]` to `out`.
+/// The message `[from, a, b, from]`, with nothing else in it: a notification.
+fn notification(from: u64, a: u64, b: u64) -> Message {
+    let mut msg = [0; message::WORDS];
+    msg[..4].copy_from_slice(&[from, a, b, from]);
+    msg
+}
+
+/// Waits for the next message and writes it to `out` (the `ipc_recv` system call).
 ///
 /// Delivers, in order of priority: for the memory manager the address spaces that nothing uses
 /// any more (`[0, KMSG_SPACE_FREE, space, 0]`), IRQ notifications `[0, KMSG_IRQ, line, 0]`,
 /// for the task manager the reports of ended tasks (`[0, KMSG_TASK_EXIT, tid, 0]`
 /// and `[0, KMSG_TASK_FAULT, tid, 0]`), mailbox messages `[task, a, b, task]`, then the oldest
-/// pending call `[client thread, op, len, client task]`.
+/// pending call `[client thread, op, len, client task, ...]`.
 pub(crate) fn ipc_recv(out: u64) -> i64 {
-    if !user_buffer(out, RECV_LEN as u64, true) {
+    reply_and_receive(out, None)
+}
+
+/// Completes a received call from thread `client`, then waits for the next message (the
+/// `ipc_reply_recv` system call): [`ipc_reply`] and [`ipc_recv`] under one hold of the lock.
+///
+/// Whether the client was still there to get the reply is not reported.
+pub(crate) fn ipc_reply_recv(out: u64, client: u64, status: u64) -> i64 {
+    reply_and_receive(out, Some((client, status)))
+}
+
+/// [`ipc_recv`], after the reply `(client, status)`, if any.
+fn reply_and_receive(out: u64, mut reply: Option<(u64, u64)>) -> i64 {
+    let space = current_space();
+    if !user_buffer_in(space, out, size_of::<Message>() as u64, true) {
         return -EFAULT;
     }
     loop {
         let mut t = table();
+        if let Some((client, status)) = reply.take() {
+            // An error means that the client is gone: there is nobody to tell.
+            let _ = t.complete_call(client, status);
+        }
         let Some(msg) = next_message(&mut t) else {
             let me = t.me();
             if interrupting(&t.threads[me]) {
@@ -2154,28 +2197,31 @@ pub(crate) fn ipc_recv(out: u64) -> i64 {
             continue;
         };
         drop(t);
-        let mut bytes = [0u8; RECV_LEN];
+        let mut bytes = [0u8; size_of::<Message>()];
         for (chunk, word) in bytes.as_chunks_mut::<8>().0.iter_mut().zip(msg) {
             *chunk = word.to_ne_bytes();
         }
-        return if copy_out(out, &bytes) { 0 } else { -EFAULT };
+        // The pages were present above; only if they went meanwhile, once more with a fault.
+        let copied = vmm::copy_to_user(space, out, &bytes) || copy_out(out, &bytes);
+        return if copied { 0 } else { -EFAULT };
     }
 }
 
 /// Take the current task's next message, if any.
-fn next_message(t: &mut Table) -> Option<[u64; 4]> {
+fn next_message(t: &mut Table) -> Option<Message> {
     let my = t.my_task();
     let is_manager = t.manager_slot() == Some(my);
-    if t.mm_slot() == Some(my) && t.released_len > 0 {
+    let is_memory_manager = t.mm_slot() == Some(my);
+    if is_memory_manager && t.released_len > 0 {
         t.released_len -= 1;
         let space = t.released[t.released_len];
-        return Some([PID_KERNEL, KMSG_SPACE_FREE, space.root(), PID_KERNEL]);
+        return Some(notification(PID_KERNEL, KMSG_SPACE_FREE, space.root()));
     }
     let me = &mut t.tasks[my];
     if me.irq_pending != 0 {
         let line = me.irq_pending.trailing_zeros() as u64;
         me.irq_pending &= !(1 << line);
-        return Some([PID_KERNEL, KMSG_IRQ, line, PID_KERNEL]);
+        return Some(notification(PID_KERNEL, KMSG_IRQ, line));
     }
     if is_manager {
         for (kind, slots) in [
@@ -2185,7 +2231,7 @@ fn next_message(t: &mut Table) -> Option<[u64; 4]> {
             if *slots != 0 {
                 let slot = slots.trailing_zeros() as u64;
                 *slots &= !(1 << slot);
-                return Some([PID_KERNEL, kind, slot + 1, PID_KERNEL]);
+                return Some(notification(PID_KERNEL, kind, slot + 1));
             }
         }
     }
@@ -2194,7 +2240,7 @@ fn next_message(t: &mut Table) -> Option<[u64; 4]> {
         let m = me.mbox[me.mb_head];
         me.mb_head = (me.mb_head + 1) % MBOX_SIZE;
         me.mb_len -= 1;
-        return Some([m.from, m.a, m.b, m.from]);
+        return Some(notification(m.from, m.a, m.b));
     }
     let server = me.id;
     let client = (0..MAX_THREADS)
@@ -2206,7 +2252,27 @@ fn next_message(t: &mut Table) -> Option<[u64; 4]> {
     let c = &mut t.threads[client];
     c.call.received = true;
     let task = t.tasks[c.task].id;
-    Some([client as u64 + 1, c.call.op, c.call.len, task])
+    let call = &t.threads[client].call;
+    let mut msg = [0; message::WORDS];
+    msg[..message::HEADER_WORDS].copy_from_slice(&[
+        client as u64 + 1,
+        call.op,
+        call.len,
+        task,
+        if call.forwarded {
+            message::FORWARDED
+        } else {
+            0
+        },
+        // Only the memory manager learns the address space of the caller's task.
+        if is_memory_manager {
+            call.space.root()
+        } else {
+            0
+        },
+    ]);
+    msg[message::HEADER_WORDS..].copy_from_slice(&call.data);
+    Some(msg)
 }
 
 // ---- IPC: synchronous calls -------------------------------------------------
@@ -2239,9 +2305,23 @@ fn call(
     interruptible: bool,
     forwarded: Option<[u64; 6]>,
 ) -> i64 {
+    let space = current_space();
     // The buffer's pages present: the server reaches it while the caller waits.
-    if !user_buffer(buf, len, access != Access::ReadOnly) {
+    if !user_buffer_in(space, buf, len, access != Access::ReadOnly) {
         return -EFAULT;
+    }
+    let mut data = [0u64; message::DATA_WORDS];
+    if let Some(args) = forwarded {
+        data[..args.len()].copy_from_slice(&args);
+    } else if access.allows(false) && len > 0 {
+        let mut bytes = [0u8; message::DATA_LEN];
+        let n = len.min(message::DATA_LEN as u64) as usize;
+        if !vmm::copy_from_user(space, buf, &mut bytes[..n]) {
+            return -EFAULT;
+        }
+        for (word, chunk) in data.iter_mut().zip(bytes.as_chunks::<8>().0) {
+            *word = u64::from_ne_bytes(*chunk);
+        }
     }
     let me = {
         let mut t = table();
@@ -2257,7 +2337,6 @@ fn call(
         }
         t.call_seq += 1;
         let seq = t.call_seq;
-        let space = t.cur().space;
         let th = &mut t.threads[me];
         th.call = Call {
             server: dest,
@@ -2271,7 +2350,7 @@ fn call(
             interruptible,
             forwarded: forwarded.is_some(),
             space,
-            args: forwarded.unwrap_or_default(),
+            data,
         };
         th.state = State::BlockedCall;
         t.wake_receiver_here(server); // This CPU runs it next, unless another one is faster.
@@ -2283,47 +2362,9 @@ fn call(
 
 /// Completes a received call from thread `client` (the `ipc_reply` system call).
 pub(crate) fn ipc_reply(client: u64, status: u64) -> i64 {
-    let mut t = table();
-    match t.received_call(client) {
-        Ok(slot) => {
-            t.threads[slot].call.result = status as i64;
-            t.make_ready_later(slot);
-            0
-        }
+    match table().complete_call(client, status) {
+        Ok(()) => 0,
         Err(e) => e,
-    }
-}
-
-/// Writes the arguments of thread `client`'s call, which the caller has received, to `out`
-/// (the `ipc_args` system call; see [`haisuli_abi::ipc_args`]).
-///
-/// Only the memory manager learns the address space of the caller's task.
-pub(crate) fn ipc_args(client: u64, out: u64) -> i64 {
-    let words = {
-        let t = table();
-        let slot = match t.received_call(client) {
-            Ok(slot) => slot,
-            Err(e) => return e,
-        };
-        let call = &t.threads[slot].call;
-        let mut words = [0u64; ipc_args::WORDS];
-        if call.forwarded {
-            words[0] = ipc_args::FORWARDED;
-        }
-        if t.is_memory_manager() {
-            words[1] = call.space.root();
-        }
-        words[2..].copy_from_slice(&call.args);
-        words
-    };
-    let mut bytes = [0u8; ipc_args::WORDS * 8];
-    for (chunk, word) in bytes.as_chunks_mut::<8>().0.iter_mut().zip(words) {
-        *chunk = word.to_ne_bytes();
-    }
-    if copy_out(out, &bytes) {
-        0
-    } else {
-        -EFAULT
     }
 }
 
@@ -2338,25 +2379,24 @@ pub(crate) fn ipc_transfer(client: u64, offset: u64, local: u64, len: u64, to_cl
     if !user_buffer(local, len, !to_client) {
         return -EFAULT;
     }
-    let (call, task, client_space, my_space) = {
+    let (remote, n, task, client_space, my_space) = {
         let mut t = table();
         let slot = match t.received_call(client) {
             Ok(slot) => slot,
             Err(e) => return e,
         };
-        let call = t.threads[slot].call;
+        let call = &t.threads[slot].call;
         if !call.access.allows(to_client) {
             return -EACCES;
         }
         if offset > call.len {
             return -EINVAL;
         }
+        let (remote, n) = (call.buf + offset, len.min(call.len - offset));
         let task = t.threads[slot].task;
         t.tasks[task].pins += 1;
-        (call, task, t.tasks[task].space, t.cur().space)
+        (remote, n, task, t.tasks[task].space, t.cur().space)
     };
-    let n = len.min(call.len - offset);
-    let remote = call.buf + offset;
     let ok = if to_client {
         vmm::copy_user_to_user(client_space, remote, my_space, local, n)
     } else {

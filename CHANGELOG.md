@@ -11,15 +11,24 @@ roadmap are in [TODO.md](TODO.md).
 - `make bench`: a benchmark of IPC and the calls built on it (`/bin/ipc_bench`, run by
   `test/bench_ipc.py`), in instructions per operation, or in time. `make check` holds every case to
   `test/ipc_baseline.json`.
+- `ipc_reply_recv`: `ipc_reply` and `ipc_recv` in one system call, which every server's loop uses.
 
 ### Changed
 
+- `ipc_recv` fills in 14 words instead of 4 (`abi::message`): also flags, the address space of the
+  caller's task (for the memory server), and the first 64 bytes of the call's buffer or the
+  arguments of a forwarded call. With `ipc_reply_recv`, a small request takes 2 system calls
+  instead of 4: 6,800 instructions instead of 8,900 on x86_64, and 1.6 us instead of 2.1 under KVM.
 - `ipc_read` and `ipc_write` copy straight from one task's frames to the other's, up to a page at a
   time, instead of through a 256-byte buffer in the kernel. A call whose server reads 64 KiB takes
   about 34,000 instructions instead of 161,000 on x86_64, one that reads 4 KiB 10,400 instead of
   18,100.
 - The process server logs the end of a process only if its wait status is not 0: a signal, a fault
   or an unsuccessful exit. The serial line made that line most of what a `fork` cost.
+
+### Removed
+
+- `ipc_args` (0x101D): the message has what it reported.
 
 ## 0.5.0
 

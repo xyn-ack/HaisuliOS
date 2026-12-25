@@ -103,6 +103,15 @@ def test_ipc_copies_exactly_the_bytes_asked_for(sh):
     probe(sh, "ipc-copy")
 
 
+def test_a_message_carries_the_start_of_the_calls_buffer(sh):
+    probe(sh, "ipc-message")
+
+
+def test_an_interrupted_ipc_reply_recv_does_not_reply_twice(sh):
+    # Its client may have called again meanwhile, and another thread may have received that call.
+    probe(sh, "ipc-reply-recv")
+
+
 def test_execve_keeps_and_resets_what_posix_says(sh):
     probe(sh, "exec")
 

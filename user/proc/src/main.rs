@@ -81,8 +81,8 @@ const PID_MAX: u64 = 32767;
 ///
 /// The system shuts down when init ends.
 const INIT_PID: u64 = 1;
-/// The most words of a request (`OP_SIGACTION`).
-const REQUEST_WORDS_MAX: usize = 10;
+/// The words of an `OP_SIGACTION` request: the last four are for the answer.
+const SIGACTION_WORDS: u64 = 10;
 /// The most threads of one process that can wait in `pause` or `wait4` at once.
 const MAX_WAITERS: usize = 8;
 /// The file listing the system servers to start at boot, one path per line.
@@ -369,22 +369,9 @@ fn reply(client: u64, status: i64) {
     let _ = sys::ipc_reply(client, status);
 }
 
-/// Reads the first `N` words of `client`'s request.
-fn read_words<const N: usize>(client: u64, len: u64) -> Result<[u64; N], i64> {
-    let mut bytes = [0u8; REQUEST_WORDS_MAX * 8];
-    if N > REQUEST_WORDS_MAX || (len as usize) < N * 8 {
-        return Err(-EINVAL);
-    }
-    match sys::ipc_read(client, 0, &mut bytes[..N * 8]) {
-        Ok(n) if n == N * 8 => {}
-        Ok(_) => return Err(-EINVAL),
-        Err(e) => return Err(-e.0),
-    }
-    let mut words = [0u64; N];
-    for (w, b) in words.iter_mut().zip(bytes.as_chunks::<8>().0) {
-        *w = u64::from_ne_bytes(*b);
-    }
-    Ok(words)
+/// The first `N` words of request `m`.
+fn read_words<const N: usize>(m: &Message) -> Result<[u64; N], i64> {
+    m.words().ok_or(-EINVAL)
 }
 
 /// Stores the wait status in the `wait4` request of thread `client`; returns its result.
@@ -466,14 +453,16 @@ impl Server {
 
     // ---- Requests ---------------------------------------------------------------
 
-    /// Handles one message: a request, or a kernel report of an ended task.
-    fn serve(&mut self, m: Message) {
+    /// Handles one message: a request, or a kernel report of an ended task. Returns the reply to
+    /// make, if any: the client and its status.
+    fn serve(&mut self, m: &Message) -> Option<(u64, i64)> {
         match (m.sender, m.a) {
             (PID_KERNEL, KMSG_TASK_EXIT) => self.task_ended(m.b, Termination::exit(0)),
             (PID_KERNEL, KMSG_TASK_FAULT) => self.task_ended(m.b, Termination::Signalled(SIGSEGV)),
             (PID_KERNEL, _) => {}
-            (client, op) => self.request(client, m.task, op, m.b),
+            (client, _) => return self.request(m).map(|status| (client, status)),
         }
+        None
     }
 
     /// The kernel reports that task `tid` ended by itself: so did its process.
@@ -484,29 +473,28 @@ impl Server {
         }
     }
 
-    /// Handles request `op` from thread `client` of task `task`, whose call buffer is `len`
-    /// bytes.
-    fn request(&mut self, client: u64, task: u64, op: u64, len: u64) {
+    /// Handles request `m`; returns its reply, unless that is made later (or never).
+    fn request(&mut self, m: &Message) -> Option<i64> {
+        let (client, op, len, task) = (m.sender, m.a, m.b, m.task);
         let Some(i) = self.by_tid(task) else {
-            reply(client, -ESRCH);
-            return;
+            return Some(-ESRCH);
         };
         let result = match op {
             OP_GETPID => Some(self.procs[i].pid as i64),
             OP_GETPPID => Some(self.procs[i].ppid as i64),
             OP_FORK => Some(self.fork(i, client)),
-            OP_EXIT => match read_words::<1>(client, len) {
+            OP_EXIT => match read_words::<1>(m) {
                 Ok([code]) => {
                     self.terminate(i, Termination::exit(code as i32));
                     None
                 }
                 Err(e) => Some(e),
             },
-            OP_WAIT => match read_words::<2>(client, len) {
+            OP_WAIT => match read_words::<2>(m) {
                 Ok([want, options]) => self.wait(i, client, want as i64, options),
                 Err(e) => Some(e),
             },
-            OP_KILL => Some(match read_words::<2>(client, len) {
+            OP_KILL => Some(match read_words::<2>(m) {
                 Ok([pid, sig]) => {
                     let target = match pid as i64 {
                         -1 => Target::All,
@@ -518,7 +506,7 @@ impl Server {
                 }
                 Err(e) => e,
             }),
-            OP_KILL_PGRP => Some(match read_words::<2>(client, len) {
+            OP_KILL_PGRP => Some(match read_words::<2>(m) {
                 Ok([0, _]) => -EINVAL,
                 Ok([pgid, sig]) => self.send(i, Target::Group(pgid), sig),
                 Err(e) => e,
@@ -532,25 +520,25 @@ impl Server {
                     Some(-EAGAIN)
                 }
             }
-            OP_SIGACTION => Some(self.sigaction(client, i, len)),
-            OP_SIGPROCMASK => Some(self.sigprocmask(client, i, len)),
-            OP_SIGRETURN => Some(match read_words::<1>(client, len) {
+            OP_SIGACTION => Some(self.sigaction(m, i)),
+            OP_SIGPROCMASK => Some(self.sigprocmask(m, i)),
+            OP_SIGRETURN => Some(match read_words::<1>(m) {
                 Ok([mask]) => {
                     self.procs[i].signals.blocked = SigSet::from_bits(mask).blockable();
                     0
                 }
                 Err(e) => e,
             }),
-            OP_SETPGID => Some(match read_words::<2>(client, len) {
+            OP_SETPGID => Some(match read_words::<2>(m) {
                 Ok([pid, pgid]) => self.setpgid(i, pid, pgid),
                 Err(e) => e,
             }),
-            OP_GETPGID => Some(match read_words::<1>(client, len) {
+            OP_GETPGID => Some(match read_words::<1>(m) {
                 Ok([pid]) => self.attribute(i, pid, |p| p.pgid),
                 Err(e) => e,
             }),
             OP_SETSID => Some(self.setsid(i)),
-            OP_GETSID => Some(match read_words::<1>(client, len) {
+            OP_GETSID => Some(match read_words::<1>(m) {
                 Ok([pid]) => self.attribute(i, pid, |p| p.sid),
                 Err(e) => e,
             }),
@@ -558,7 +546,7 @@ impl Server {
             OP_EXEC => self.exec(i, client, len),
             _ => Some(-ENOSYS),
         };
-        if let Some(status) = result {
+        if result.is_some() {
             // Signals that became deliverable (a mask that changed, a handler
             // that returned, a signal the process sent itself) act now, before
             // the reply: a handler goes to the thread that gets it, which then
@@ -568,8 +556,8 @@ impl Server {
             if self.procs[i].alive() && self.procs[i].tid == task {
                 self.act_returning(i, Some(client));
             }
-            reply(client, status);
         }
+        result
     }
 
     /// `fork`: copies process `i` into a new child process, whose only thread is a copy of the
@@ -1147,14 +1135,14 @@ impl Server {
         }
     }
 
-    /// `rt_sigaction` by thread `client`: sets (and reports) the disposition of a signal of
+    /// `rt_sigaction` (request `m`): sets (and reports) the disposition of a signal of
     /// process `i`.
-    fn sigaction(&mut self, client: u64, i: usize, len: u64) -> i64 {
-        let [sig, set, handler, flags, restorer, mask] = match read_words::<6>(client, len) {
+    fn sigaction(&mut self, m: &Message, i: usize) -> i64 {
+        let [sig, set, handler, flags, restorer, mask] = match read_words::<6>(m) {
             Ok(w) => w,
             Err(e) => return e,
         };
-        if len < (REQUEST_WORDS_MAX * 8) as u64 || sig == 0 || !signals::valid(sig) {
+        if m.b < SIGACTION_WORDS * 8 || sig == 0 || !signals::valid(sig) {
             return -EINVAL;
         }
         let new = SigAction::from_words(&[handler, flags, restorer, mask]);
@@ -1162,7 +1150,7 @@ impl Server {
             return -EINVAL;
         }
         let p = &mut self.procs[i];
-        if let Err(e) = write_words(client, 6, &p.signals.actions[sig as usize].to_words()) {
+        if let Err(e) = write_words(m.sender, 6, &p.signals.actions[sig as usize].to_words()) {
             return e;
         }
         if set == 1 {
@@ -1174,17 +1162,17 @@ impl Server {
         0
     }
 
-    /// `rt_sigprocmask` by thread `client`: changes (and reports) the blocked signals of
+    /// `rt_sigprocmask` (request `m`): changes (and reports) the blocked signals of
     /// process `i`.
     ///
     /// SIGKILL and SIGSTOP are silently left unblocked. Signals that become
     /// unblocked are delivered when the call returns.
-    fn sigprocmask(&mut self, client: u64, i: usize, len: u64) -> i64 {
-        let [how, set_given, set] = match read_words::<3>(client, len) {
+    fn sigprocmask(&mut self, m: &Message, i: usize) -> i64 {
+        let [how, set_given, set] = match read_words::<3>(m) {
             Ok(w) => w,
             Err(e) => return e,
         };
-        if len < 4 * 8 {
+        if m.b < 4 * 8 {
             return -EINVAL;
         }
         let old = self.procs[i].signals.blocked;
@@ -1196,7 +1184,7 @@ impl Server {
             (_, SIG_SETMASK) => set,
             _ => return -EINVAL,
         };
-        if let Err(e) = write_words(client, 3, &[old.bits()]) {
+        if let Err(e) = write_words(m.sender, 3, &[old.bits()]) {
             return e;
         }
         self.procs[i].signals.blocked = new.blockable();
@@ -1331,9 +1319,10 @@ fn main(_: haisuli_rt::StartInfo) -> i32 {
     // Only as the task manager may the server start tasks.
     server.start_servers();
     log(format_args!("[proc] serving POSIX processes"));
+    let mut reply = None;
     loop {
-        match sys::ipc_recv() {
-            Ok(m) => server.serve(m),
+        match sys::ipc_next(reply.take()) {
+            Ok(m) => reply = server.serve(&m),
             Err(e) => {
                 log(format_args!("[proc] ipc_recv failed: errno {}", e.0));
                 return 1;
