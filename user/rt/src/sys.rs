@@ -237,15 +237,19 @@ enum Sys<'a> {
         device: u64,
         spares: &'a mut [u64; VM_SPARES],
     },
-    /// The kernel only reads `data`.
+    /// The kernel reads and writes `frames`.
+    VmCopy {
+        from: u64,
+        to: u64,
+        addr: u64,
+        end: u64,
+        frames: &'a mut [u64],
+    },
+    /// The kernel only reads `frames` and `data`.
     FrameWrite {
-        frame: u64,
+        frames: &'a [u64],
         offset: u64,
         data: &'a [u8],
-    },
-    FrameCopy {
-        dst: u64,
-        src: u64,
     },
     /// The kernel writes up to `out.len()` ranges.
     MemRanges(&'a mut [[u64; 2]]),
@@ -441,15 +445,35 @@ fn invoke(call: Sys<'_>) -> i64 {
             nr::VM_MAP_DEVICE,
             [space, addr, device, spares.as_mut_ptr() as u64, 0, 0],
         ),
+        Sys::VmCopy {
+            from,
+            to,
+            addr,
+            end,
+            frames,
+        } => (
+            nr::VM_COPY,
+            [
+                from,
+                to,
+                addr,
+                end,
+                frames.as_mut_ptr() as u64,
+                frames.len() as u64,
+            ],
+        ),
         Sys::FrameWrite {
-            frame,
+            frames,
             offset,
             data,
         } => {
             let (p, l) = ro(data);
-            (nr::FRAME_WRITE, [frame, offset, p, l, 0, 0])
+            let list = frames.as_ptr() as u64;
+            (
+                nr::FRAME_WRITE,
+                [list, frames.len() as u64, offset, p, l, 0],
+            )
         }
-        Sys::FrameCopy { dst, src } => (nr::FRAME_COPY, [dst, src, 0, 0, 0, 0]),
         Sys::MemRanges(out) => (
             nr::MEM_RANGES,
             [out.as_mut_ptr() as u64, out.len() as u64, 0, 0, 0, 0],
@@ -1233,19 +1257,29 @@ pub fn vm_map_device(
     }))
 }
 
-/// Copies `data` into frame `frame` at `offset` (memory server only).
-pub fn frame_write(frame: u64, offset: u64, data: &[u8]) -> Result<()> {
+/// Copies the memory mapped in `[addr, end)` of space `from` to the same addresses of space `to`,
+/// into free frames from `frames` (the kernel zeroes the words it took, also for page tables).
+/// Returns the address to go on from with more frames, `end` if there is no more to copy (memory
+/// server only).
+pub fn vm_copy(from: u64, to: u64, addr: u64, end: u64, frames: &mut [u64]) -> Result<u64> {
+    check(invoke(Sys::VmCopy {
+        from,
+        to,
+        addr,
+        end,
+        frames,
+    }))
+}
+
+/// Fills free `frames`, one after another, with `data` at `offset` and zeros around it (memory
+/// server only).
+pub fn frame_write(frames: &[u64], offset: u64, data: &[u8]) -> Result<()> {
     check(invoke(Sys::FrameWrite {
-        frame,
+        frames,
         offset,
         data,
     }))
     .map(drop)
-}
-
-/// Copies the page of frame `src` into frame `dst` (memory server only).
-pub fn frame_copy(dst: u64, src: u64) -> Result<()> {
-    check(invoke(Sys::FrameCopy { dst, src })).map(drop)
 }
 
 /// Writes the ranges of free frames, `[start, end)`, to `out` and returns how many (memory

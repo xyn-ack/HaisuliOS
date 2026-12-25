@@ -170,6 +170,15 @@ pub(crate) fn read_u64(addr: u64) -> u64 {
     u64::from_ne_bytes(b)
 }
 
+/// Reads the words from `addr` on (8-byte aligned) into `out`.
+pub(crate) fn read_words(addr: u64, out: &mut [u64]) {
+    check(addr, size_of_val(out));
+    // SAFETY: As in `read`; any bytes make a `u64`.
+    unsafe {
+        core::ptr::copy_nonoverlapping(virt(addr) as *const u64, out.as_mut_ptr(), out.len())
+    };
+}
+
 pub(crate) fn write_u64(addr: u64, v: u64) {
     write(addr, &v.to_ne_bytes());
 }

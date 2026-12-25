@@ -61,9 +61,10 @@ starts threads with the runtime's `thread::spawn`, on the kernel's `clone`.
 
 `/bin/mm_test` does the same for the memory server (`test_mm.py`): `mm_test CASE [N]` runs one
 case (`lazy`, `zero`, `munmap`, `reuse`, `mprotect`, `wx`, `fixed`, `stack`, `stack-overflow`,
-`brk`, `fork`, `fork-loop N`, `syscall-buffers`, `oom`, `exec`, `threads N`, `layout`). It makes
-the memory calls by their Linux numbers and flags, as a libc would, and what is meant to fault
-does so in a child, whose end the case checks.
+`brk`, `fork`, `fork-map`, `fork-oom`, `fault-around`, `fork-loop N`, `syscall-buffers`, `oom`,
+`exec`, `threads N`, `not-the-server`, `layout`). It makes the memory calls by their Linux
+numbers and flags, as a libc would, and what is meant to fault does so in a child, whose end the
+case checks.
 
 ## The benchmark
 

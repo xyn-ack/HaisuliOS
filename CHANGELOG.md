@@ -12,6 +12,8 @@ roadmap are in [TODO.md](TODO.md).
   `test/bench_ipc.py`), in instructions per operation, or in time. `make check` holds every case to
   `test/ipc_baseline.json`.
 - `ipc_reply_recv`: `ipc_reply` and `ipc_recv` in one system call, which every server's loop uses.
+- `vm_copy` (0x102D), for the memory server: copies the memory of a range of one address space into
+  another.
 
 ### Changed
 
@@ -28,12 +30,19 @@ roadmap are in [TODO.md](TODO.md).
   what the CPU runs, nor on every return from a system call, and keeps the threads in each state as
   bit sets instead of searching the table. An empty call takes about 2,500 instructions instead of
   6,200 on x86_64, and 1.1 us instead of 1.4 under KVM.
+- The memory server handles many pages per system call: `fork` copies neighbouring areas with
+  `vm_copy`, `execve` fills and maps a segment with one `frame_write` (which takes a list of frames,
+  and zeroes what it does not write) and one `vm_map`, and a page fault maps its window at once. The
+  kernel reads page tables 32 entries at a time to walk or destroy an address space. On x86_64, a
+  `fork` with its child's exit takes about 102,000 instructions instead of 217,000, with an
+  `execve` 268,000 instead of 470,000, and a page fault 14,700 instead of 28,500.
 - The process server logs the end of a process only if its wait status is not 0: a signal, a fault
   or an unsuccessful exit. The serial line made that line most of what a `fork` cost.
 
 ### Removed
 
 - `ipc_args` (0x101D): the message has what it reported.
+- `frame_copy` (0x1028): `vm_copy` copies a range.
 
 ## 0.5.0
 

@@ -109,6 +109,6 @@ Known limitations (see the README) that are worth fixing on the way:
 - Memory: another frame allocator (a buddy allocator, for contiguous runs of frames) behind the
   memory server's `FrameAllocator`; the boot modules' memory back to the memory server once they
   are loaded; address space ids (so that switching address spaces need not forget every
-  translation, and shootdowns can be narrower); batching more than one page per `vm_map` of a
-  fault-around; the file system's fixed 8 MiB pool, when the file system moves to user space.
+  translation, and shootdowns can be narrower); the file system's fixed 8 MiB
+  pool, when the file system moves to user space.
 - The memory server is trusted and cannot be restarted: the kernel panics if it ends.

@@ -391,19 +391,20 @@ has: `[mm] serving memory: 29577 frames (115 MiB) free, bitmap allocator`. The f
 records what each frame is used for: the kernel's own, the memory server's (free, or mapped into
 user space, with a count), or a page table. That is the isolation: user space can only ever map
 the memory server's frames, never the kernel's nor a page table, and the memory server can only
-write its own frames.
+fill frames that are free.
 
 **Address spaces.** The memory server builds every address space but its own, from its frames: a
 root frame names one (`vm_space_new`), and the kernel maps frames into it on the server's behalf
 (`vm_map`), taking the page tables it needs from *spare* frames that the server passes along. It
 unmaps pages (`vm_unmap`), changes their protection (`vm_protect`), lists what is mapped
-(`vm_walk`), and takes an address space apart once no task uses it (`vm_space_destroy`), handing
-back the frames that came free. Every kernel access to user memory goes through the page tables,
-under the address space's lock, so a frame is never freed (and reused) while the kernel copies
-to or from it. `ipc_read` and `ipc_write` copy straight from one task's frames to the other's, up
-to a page at a time, under the locks of both address spaces. A task runs in the address space it is started with (`task_spawn`, `task_exec`,
-`task_fork` take one); when nothing uses it any more, the kernel tells the memory server
-(`KMSG_SPACE_FREE`), which takes it apart.
+(`vm_walk`), copies the memory of a range into another address space (`vm_copy`, for `fork`),
+and takes an address space apart once no task uses it (`vm_space_destroy`), handing back the
+frames that came free. Every kernel access to user memory goes through the page tables, under
+the address space's lock, so a frame is never freed (and reused) while the kernel copies to or
+from it. `ipc_read` and `ipc_write` copy straight from one task's frames to the other's, up to a
+page at a time, under the locks of both address spaces. A task runs in the address space it is
+started with (`task_spawn`, `task_exec`, `task_fork` take one); when nothing uses it any more,
+the kernel tells the memory server (`KMSG_SPACE_FREE`), which takes it apart.
 
 **TLB shootdown.** When pages are unmapped or lose permissions, every CPU that may have cached
 their translations must forget them before the frames can be reused. On arm64 one instruction
@@ -428,7 +429,9 @@ or a boot module), lays out the image, the heap, the stack and the arguments, an
 pages that hold bytes of the file, and the arguments'. `mmap` (private anonymous memory, also at
 a fixed address), `munmap`, `mprotect` and `brk` are system calls with their Linux numbers, which
 the kernel forwards to it as calls that the thread makes: their arguments travel with the
-message. `fork` copies the pages of the parent that have memory into a new address space.
+message. `fork` copies the pages of the parent that have memory into a new address space. A system
+call per page would cost more than the page: the server fills and maps a segment's pages with one
+`frame_write` and one `vm_map`, and copies neighbouring areas with one `vm_copy` for up to 64 frames.
 The server is no POSIX process, and its own memory, which the kernel mapped when it started it,
 never faults.
 
@@ -438,16 +441,16 @@ stack and every `mmap` work that way, so a program may map more than the machine
 machine with 128 MiB, say), and pays only for what it uses. A page fault of user mode (x86's
 `#PF`, arm64's translation, access flag and permission faults) becomes a call that the faulting
 thread makes to the memory server (`abi::mm::OP_FAULT`, with the address and whether it was a
-write or a fetch): the server gives the page a zeroed frame if its area allows the access, and the
-thread makes the access again; otherwise the kernel reports the fault, as before, and the process
-dies of `SIGSEGV`. A fault also gives memory to the pages around it that have none yet (the
-aligned window of 8 pages, within the area: *fault-around*), since memory is mostly touched in
-order and every fault is a round trip through the kernel and the server: a program that fills a
-buffer faults once every 32 KiB, not every 4 KiB. Which pages, when, and how many is the
-server's policy, like the allocator. The stack is an area of 8 MiB that gets memory as it grows; beyond it nothing
-is mapped, so a runaway recursion ends in `SIGSEGV`, not in other memory. A thread that waited
-for its fault to be resolved then looks at what happened meanwhile (an upcall, a stop), as at the
-end of a system call.
+write or a fetch): the server gives the page a zeroed frame if its area allows the access, and
+the thread makes the access again; otherwise the kernel reports the fault, as before, and the
+process dies of `SIGSEGV`. A fault also gives memory to the pages around it, up to the next ones
+that have some (in the aligned window of 8 pages, within the area: *fault-around*), with one
+`vm_map`, since memory is mostly touched in order and every fault is a round trip through the
+kernel and the server: a program that fills a buffer faults once every 32 KiB, not every 4 KiB.
+Which pages, when, and how many is the server's policy, like the allocator. The stack is an area
+of 8 MiB that gets memory as it grows; beyond it nothing is mapped, so a runaway recursion ends
+in `SIGSEGV`, not in other memory. A thread that waited for its fault to be resolved then looks
+at what happened meanwhile (an upcall, a stop), as at the end of a system call.
 
 The kernel itself never faults on user memory. A system call that reads or writes the caller's
 memory first makes sure its pages are present (`task::user_buffer`), asking the memory server for
@@ -548,12 +551,12 @@ are system calls, which the kernel forwards to the memory server (see *Memory*).
 | 0x1024 | `vm_protect(space,addr,n,prot)`   | memory server; changes the protection of mapped pages  |
 | 0x1025 | `vm_walk(space,addr,end,out,cap)` | memory server; lists the mapped pages: `[address, frame + VM_* bits]` |
 | 0x1026 | `vm_map_device(space,addr,id,spares)` | memory server; maps the registers of a device granted to the space's task |
-| 0x1027 | `frame_write(frame,off,buf,len)`  | memory server; writes into one of its frames            |
-| 0x1028 | `frame_copy(dst,src)`             | memory server; copies one of its frames into another    |
+| 0x1027 | `frame_write(frames,n,off,buf,len)` | memory server; fills free frames: its bytes, and zeros around them |
 | 0x1029 | `mem_ranges(out,cap)`             | memory server; the free frames, as ranges (at boot: all of its memory) |
 | 0x102A | `module_info(index,out)`          | memory server; a boot module's size and name            |
 | 0x102B | `module_read(index,off,buf,len)`  | memory server; a boot module's contents                 |
 | 0x102C | `task_space(tid)`                 | memory server; the address space a task runs in         |
+| 0x102D | `vm_copy(from,to,addr,end,frames,n)` | memory server; copies the memory of a range into another address space, in frames (and page tables) from `frames` |
 
 Task ids are the kernel's; pids are the process server's. IPC addresses
 tasks, and any thread of a server may receive its calls; a call is made by a

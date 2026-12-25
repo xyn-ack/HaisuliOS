@@ -28,13 +28,21 @@
 //! - `brk`: the program break moves up and down; memory above it is gone.
 //! - `fork`: a child gets a copy of its parent's memory, touched or not, and its writes stay its
 //!   own.
+//! - `fork-map`: a child's copy of a large mapping with holes in it, over several page tables, has
+//!   every page's contents and protection.
+//! - `fork-oom`: a `fork` that there is not enough memory for fails with `ENOMEM`, every time, and
+//!   gives back what it took.
+//! - `fault-around`: a fault next to pages that have memory leaves those alone.
 //! - `fork-loop N`: `N` children in a row each fill 1 MiB and exit: a leak would run out.
 //! - `syscall-buffers`: the kernel reads into and writes from pages that were never touched;
 //!   read-only and unmapped buffers fail with `EFAULT`.
 //! - `oom`: a child that touches more memory than the machine has dies of a signal; afterwards
 //!   its memory is back.
-//! - `exec`: after `execve`, nothing of the old program's mappings is left.
+//! - `exec`: after `execve`, nothing of the old program's mappings is left, nor of what the new
+//!   program's memory held before.
 //! - `threads N`: `N` threads fault in pages of one mapping at the same time, some the same page.
+//! - `not-the-server`: the calls that build address spaces fail with `EPERM` for any task but the
+//!   memory server.
 //! - `layout`: code and constants are not writable, data is not executable, and the first page is
 //!   not mapped.
 
@@ -46,7 +54,7 @@
 use core::fmt;
 use core::hint::black_box;
 use core::sync::atomic::{AtomicU64, Ordering};
-use haisuli_rt::abi::errno::{EACCES, EFAULT, EINVAL, ENOMEM};
+use haisuli_rt::abi::errno::{EACCES, EFAULT, EINVAL, ENOMEM, EPERM};
 use haisuli_rt::abi::fcntl::{O_CREAT, O_RDONLY, O_RDWR, O_TRUNC};
 use haisuli_rt::abi::signal::SIGSEGV;
 use haisuli_rt::abi::{nr, Termination};
@@ -300,12 +308,16 @@ fn main(info: haisuli_rt::StartInfo) -> i32 {
         ("stack-overflow", None) => stack_overflow(&mut c),
         ("brk", None) => program_break(&mut c),
         ("fork", None) => fork(&mut c),
+        ("fork-map", None) => fork_map(&mut c),
+        ("fork-oom", None) => fork_oom(&mut c),
+        ("fault-around", None) => fault_around(&mut c),
         ("fork-loop", Some(n)) => fork_loop(&mut c, n),
         ("syscall-buffers", None) => syscall_buffers(&mut c),
         ("oom", None) => oom(&mut c),
         ("exec", None) => exec(&mut c),
         ("exec-stage2", Some(addr)) => exec_stage2(&mut c, addr),
         ("threads", Some(n)) if (1..=MAX_THREADS + 1).contains(&n) => threads(&mut c, n),
+        ("not-the-server", None) => not_the_server(&mut c),
         ("layout", None) => layout(&mut c),
         _ => {
             println!("mm_test: bad case or N: {}", case);
@@ -654,6 +666,174 @@ fn fork(c: &mut Checks) {
     );
 }
 
+/// `fork-map`: a large mapping with holes and mixed protections, copied.
+fn fork_map(c: &mut Checks) {
+    /// Pages of the mapping: more than one page table maps (2 MiB), wherever it starts.
+    const PAGES: u64 = 1200;
+    /// The first pages all have memory: more than the server copies in one go.
+    const DENSE: u64 = 300;
+    /// After them, one page in this many is touched: the ones between have no memory.
+    const STRIDE: u64 = 37;
+    /// Pages that lose permissions once they are filled.
+    const READ_ONLY: u64 = 5;
+    const NO_ACCESS: u64 = 130;
+
+    let Ok(base) = anon(PAGES * PAGE, RW) else {
+        c.check(false, format_args!("map {} pages", PAGES));
+        return;
+    };
+    let filled = |page: u64| page < DENSE || page.is_multiple_of(STRIDE);
+    for page in (0..PAGES).filter(|&p| filled(p)) {
+        poke(base + page * PAGE, page + 1);
+        poke(base + page * PAGE + PAGE - 8, !page);
+    }
+    let r = [
+        mprotect(base + READ_ONLY * PAGE, PAGE, PROT_READ),
+        mprotect(base + NO_ACCESS * PAGE, PAGE, PROT_NONE),
+    ];
+    c.check(r == [0, 0], format_args!("protect two pages: {:?}", r));
+    let intact = || {
+        (0..PAGES).filter(|&p| p != NO_ACCESS).all(|page| {
+            let at = base + page * PAGE;
+            let expected = if filled(page) {
+                [page + 1, !page]
+            } else {
+                [0, 0]
+            };
+            [peek(at), peek(at + PAGE - 8)] == expected
+        })
+    };
+    works(c, "the child has every page's contents", intact);
+    works(c, "the child can write its pages", || {
+        (0..PAGES)
+            .filter(|&p| p != NO_ACCESS && p != READ_ONLY)
+            .for_each(|page| poke(base + page * PAGE, 0));
+        true
+    });
+    works(c, "a page without access kept its contents", || {
+        let at = base + NO_ACCESS * PAGE;
+        mprotect(at, PAGE, PROT_READ) == 0 && peek(at) == NO_ACCESS + 1
+    });
+    faults(c, "the child writes a read-only page", || {
+        poke(base + READ_ONLY * PAGE, 1)
+    });
+    faults(c, "the child reads a page without access", || {
+        peek(base + NO_ACCESS * PAGE);
+    });
+    c.check(intact(), format_args!("the parent's pages are unchanged"));
+}
+
+/// `fork-oom`: a parent whose memory does not fit twice.
+fn fork_oom(c: &mut Checks) {
+    /// Most of the 128 MiB that the tests' machines have: about 115 MiB are free at first.
+    const LEN: u64 = 96 << 20;
+    /// What the machine has left besides: gone, if a failed copy kept its memory.
+    const REST: u64 = 12 << 20;
+    const TRIES: u64 = 5;
+    let Ok(base) = anon(LEN, RW) else {
+        c.check(false, format_args!("map {} bytes", LEN));
+        return;
+    };
+    for page in 0..LEN / PAGE {
+        poke(base + page * PAGE, page);
+    }
+    let failed = (0..TRIES)
+        .take_while(|_| match sys::fork() {
+            Ok(0) => sys::exit(CHILD_FAILED),
+            r => r.err().map(|e| e.0) == Some(ENOMEM),
+        })
+        .count();
+    c.check(
+        failed as u64 == TRIES,
+        format_args!("{} forks failed with ENOMEM", failed),
+    );
+    let wrong = (0..LEN / PAGE)
+        .filter(|&page| peek(base + page * PAGE) != page)
+        .count();
+    c.check(wrong == 0, format_args!("{} pages changed", wrong));
+    match anon(REST, RW) {
+        Ok(rest) => {
+            // Without memory, this process dies here.
+            for page in 0..REST / PAGE {
+                poke(rest + page * PAGE, page);
+            }
+            c.check(true, format_args!("the memory they took is back"));
+        }
+        Err(e) => {
+            c.check(false, format_args!("map {} bytes: errno {}", REST, e));
+        }
+    }
+    let r = [munmap(base, LEN)];
+    c.check(r == [0], format_args!("unmap: {:?}", r));
+    works(c, "fork with enough memory", || true);
+}
+
+/// `fault-around`: faults in a hole between pages that have memory.
+fn fault_around(c: &mut Checks) {
+    /// Pages of the mapping, and those that are replaced by fresh ones.
+    const PAGES: u64 = 32;
+    const HOLES: [(u64, u64); 4] = [(0, 1), (3, 2), (9, 6), (23, 3)];
+    let in_hole = |page: u64| HOLES.iter().any(|&(at, n)| (at..at + n).contains(&page));
+    // Each page of each hole in turn is the first to be touched.
+    for first in (0..PAGES).filter(|&p| in_hole(p)) {
+        let Ok(base) = anon(PAGES * PAGE, RW) else {
+            c.check(false, format_args!("map {} pages", PAGES));
+            return;
+        };
+        for page in 0..PAGES {
+            poke(base + page * PAGE, page + 1);
+        }
+        for (at, n) in HOLES {
+            let flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED;
+            let r = mmap(base + at * PAGE, n * PAGE, RW, flags);
+            if r != Ok(base + at * PAGE) {
+                c.check(false, format_args!("replace {} pages: {:?}", n, r));
+                return;
+            }
+        }
+        let fresh = peek(base + first * PAGE);
+        poke(base + first * PAGE, first + 1);
+        let wrong = (0..PAGES)
+            .filter(|&p| {
+                let expected = if in_hole(p) && p != first { 0 } else { p + 1 };
+                peek(base + p * PAGE) != expected
+            })
+            .count();
+        let r = munmap(base, PAGES * PAGE);
+        if fresh != 0 || wrong != 0 || r != 0 {
+            c.check(
+                false,
+                format_args!("page {}: read {}, {} pages wrong", first, fresh, wrong),
+            );
+            return;
+        }
+    }
+    c.check(true, format_args!("fresh pages between others"));
+}
+
+/// `not-the-server`: the memory server's own system calls, made by a program.
+fn not_the_server(c: &mut Checks) {
+    let calls = [
+        nr::VM_SPACE_NEW,
+        nr::VM_SPACE_DESTROY,
+        nr::VM_MAP,
+        nr::VM_UNMAP,
+        nr::VM_PROTECT,
+        nr::VM_WALK,
+        nr::VM_MAP_DEVICE,
+        nr::VM_COPY,
+        nr::FRAME_WRITE,
+        nr::MEM_RANGES,
+        nr::MODULE_INFO,
+        nr::MODULE_READ,
+        nr::TASK_SPACE,
+    ];
+    for n in calls {
+        let r = raw::call(n, [0; 6]);
+        c.check(r == -EPERM, format_args!("call {:#x}: {}", n, r));
+    }
+}
+
 /// `fork-loop N`: children that fill memory, one after another.
 fn fork_loop(c: &mut Checks, n: u64) {
     const LEN: u64 = 1 << 20;
@@ -808,6 +988,17 @@ fn hex(value: u64, buf: &mut [u8; 16]) -> &str {
 
 /// `exec`: maps memory, then runs `exec-stage2` with its address.
 fn exec(c: &mut Checks) {
+    // The new program gets the frames that this child leaves full of ones.
+    const DIRTY: u64 = 4 << 20;
+    works(c, "fill 4 MiB and exit", || {
+        let Ok(base) = anon(DIRTY, RW) else {
+            return false;
+        };
+        for word in 0..DIRTY / 8 {
+            poke(base + word * 8, u64::MAX);
+        }
+        true
+    });
     let Ok(base) = anon(PAGE, RW) else {
         c.check(false, format_args!("map a page"));
         return;
@@ -839,8 +1030,49 @@ fn decimal(mut value: u64, buf: &mut [u8; 20]) -> &str {
     core::str::from_utf8(&buf[i..]).unwrap_or("0")
 }
 
+/// How many bytes are not zero after the end of this program's segments, up to the ends of their
+/// last pages (from its ELF file's program headers); `None` if it cannot tell.
+fn dirty_tails() -> Option<usize> {
+    /// Where the ELF header says how many program headers there are; they follow it.
+    const COUNT_AT: usize = 56;
+    const HEADERS_AT: usize = 64;
+    const HEADER: usize = 56;
+    /// Fields of a program header: its type (`PT_LOAD`), address, and size in the file.
+    const TYPE_AT: usize = 0;
+    const LOAD: u8 = 1;
+    const ADDRESS_AT: usize = 16;
+    const FILE_SIZE_AT: usize = 32;
+
+    let mut head = [0u8; 512];
+    let fd = sys::open(SELF, O_RDONLY).ok()?;
+    let read = sys::read(fd, &mut head);
+    let _ = sys::close(fd);
+    read.ok()?;
+    let word = |at: usize| Some(u64::from_le_bytes(head.get(at..at + 8)?.try_into().ok()?));
+    let mut dirty = 0;
+    let mut segments = 0;
+    for i in 0..usize::from(head[COUNT_AT]) {
+        let at = HEADERS_AT + i * HEADER;
+        let size = word(at + FILE_SIZE_AT)?;
+        if head[at + TYPE_AT] != LOAD || size == 0 {
+            continue;
+        }
+        let end = word(at + ADDRESS_AT)? + size;
+        segments += 1;
+        dirty += (end..end.next_multiple_of(PAGE))
+            .filter(|&a| peek_byte(a) != 0)
+            .count();
+    }
+    (segments > 0).then_some(dirty)
+}
+
 /// The second stage of `exec`, in the new program: the old mapping at `addr` is gone.
 fn exec_stage2(c: &mut Checks, addr: u64) {
+    let dirty = dirty_tails();
+    c.check(
+        dirty == Some(0),
+        format_args!("bytes after the program's segments: {:?} not zero", dirty),
+    );
     let r = mprotect(addr, PAGE, PROT_READ);
     c.check(
         r == -ENOMEM,

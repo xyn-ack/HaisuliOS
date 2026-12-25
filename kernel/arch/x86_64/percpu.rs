@@ -63,6 +63,7 @@ pub(crate) fn init(index: usize) {
 }
 
 /// The index of the CPU this code runs on.
+#[inline(always)] // A load or two, on every path through the kernel.
 pub(crate) fn index() -> usize {
     let index: u64;
     // SAFETY: In the kernel, GS points at this CPU's `PerCpu` (see `init` and the module

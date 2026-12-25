@@ -130,6 +130,10 @@ def test_fresh_pages_read_as_zero(sh):
     mm_test(sh, "zero")
 
 
+def test_a_fault_leaves_the_pages_around_it_alone(sh):
+    mm_test(sh, "fault-around")
+
+
 def test_munmap_removes_pages(sh):
     mm_test(sh, "munmap", faults=True)
 
@@ -159,6 +163,10 @@ def test_programs_are_laid_out_write_xor_execute(sh):
     assert out.count("SIGSEGV") == 5, out
 
 
+def test_only_the_memory_server_builds_address_spaces(sh):
+    mm_test(sh, "not-the-server")
+
+
 # ---- the stack and the break ------------------------------------------------------------------
 
 
@@ -180,6 +188,15 @@ def test_brk_moves_the_program_break(sh):
 
 def test_fork_copies_memory(sh):
     mm_test(sh, "fork")
+
+
+def test_fork_copies_a_large_mapping_with_holes(sh):
+    mm_test(sh, "fork-map", faults=True)
+
+
+def test_fork_without_enough_memory_fails_and_leaks_nothing(sh):
+    mm_test(sh, "fork-oom", timeout=120)
+    assert run(sh, "echo still here") == "still here\n"
 
 
 def test_the_memory_of_ended_processes_comes_back(sh):

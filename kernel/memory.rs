@@ -4,7 +4,7 @@
 //!
 //! What the memory server, the kernel's *memory manager* (see [`crate::task`]), asks of the
 //! kernel: address spaces from its frames, mapping frames and device registers into them and
-//! unmapping them, changing protections, finding what is mapped, writing and copying its frames,
+//! unmapping them, changing protections, finding what is mapped, copying it, filling its frames,
 //! and, at boot, which memory is its and the boot modules it starts. The decisions are all the
 //! memory server's; what the kernel keeps is the mechanism, and the checks that keep memory
 //! isolated whatever it asks: only the memory manager may make these calls, address spaces are
@@ -16,11 +16,12 @@ use crate::platform::{Board, Machine, Registers};
 use crate::task;
 use crate::vmm::{self, AddressSpace};
 use haisuli_abi::errno::{EBUSY, EFAULT, EINVAL, ENODEV, EPERM};
-use haisuli_abi::mman::{VM_BATCH, VM_SPARES, VM_ZERO};
+use haisuli_abi::mman::{VM_BATCH, VM_LIST, VM_SPARES, VM_ZERO};
 use haisuli_abi::PROC_NAME_LEN;
 
 /// Entries that one call handles in one go, through a buffer on the kernel stack.
 const BATCH: usize = 128;
+const _: () = assert!(VM_LIST <= BATCH);
 
 /// The caller's address space: where the memory manager's arguments are.
 fn my_space() -> AddressSpace {
@@ -205,35 +206,43 @@ pub(crate) fn map_device(space: u64, addr: u64, device: u64, spares: u64) -> i64
     })())
 }
 
-/// `frame_write(frame, offset, buf, len)`: copies the caller's `buf[..len]` into its frame.
-pub(crate) fn frame_write(frame: u64, offset: u64, buf: u64, len: u64) -> i64 {
-    if !task::current_is_memory_manager() {
-        return -EPERM;
-    }
-    if len > PAGE_SIZE {
-        return -EINVAL;
-    }
-    let mut done = 0;
-    let mut chunk = [0u8; 512];
-    while done < len {
-        let n = (len - done).min(chunk.len() as u64) as usize;
-        if !vmm::copy_from_user(my_space(), buf + done, &mut chunk[..n]) {
-            return -EFAULT;
-        }
-        if let Err(e) = vmm::frame_write(frame, offset + done, &chunk[..n]) {
-            return e;
-        }
-        done += n as u64;
-    }
-    0
+/// `vm_copy(from, to, addr, end, frames, count)`: copies the memory of `[addr, end)`.
+pub(crate) fn copy(from: u64, to: u64, addr: u64, end: u64, list: u64, count: u64) -> i64 {
+    result((|| {
+        let (from, to) = (checked(from)?, checked(to)?);
+        let mut frames = [0u64; VM_LIST];
+        let frames = frames.get_mut(..count as usize).ok_or(-EINVAL)?;
+        read_words(list, frames)?;
+        let copied = vmm::copy_pages(from, to, addr, end, frames);
+        write_words(list, frames)?;
+        copied
+    })())
 }
 
-/// `frame_copy(dst, src)`: copies one of the caller's frames into another.
-pub(crate) fn frame_copy(dst: u64, src: u64) -> i64 {
+/// `frame_write(frames, count, offset, buf, len)`: fills the frames listed at `frames` with the
+/// caller's `buf[..len]` at `offset`, and zeros around it.
+pub(crate) fn frame_write(list: u64, count: u64, offset: u64, buf: u64, len: u64) -> i64 {
     if !task::current_is_memory_manager() {
         return -EPERM;
     }
-    result(vmm::frame_copy(dst, src).map(|()| 0))
+    result((|| {
+        let mut frames = [0u64; VM_LIST];
+        let frames = frames.get_mut(..count as usize).ok_or(-EINVAL)?;
+        read_words(list, frames)?;
+        let end = offset.checked_add(len).ok_or(-EINVAL)?;
+        if end > count * PAGE_SIZE {
+            return Err(-EINVAL);
+        }
+        for (i, &frame) in (0u64..).zip(frames.iter()) {
+            // The part of `[offset, end)` that falls into this frame.
+            let base = i * PAGE_SIZE;
+            let lo = offset.clamp(base, base + PAGE_SIZE);
+            let hi = end.clamp(lo, base + PAGE_SIZE);
+            let src = buf.wrapping_add(lo - offset.min(lo));
+            vmm::frame_fill(frame, lo - base, my_space(), src, hi - lo)?;
+        }
+        Ok(0)
+    })())
 }
 
 /// `mem_ranges(out, cap)`: lists the ranges of free frames.

@@ -29,7 +29,8 @@ use crate::arch::{phys, PageTables, Paging, Prot};
 use crate::frames::{self, Use, PAGE_SIZE};
 use crate::sync::{Guard, Lock};
 use crate::tlb;
-use haisuli_abi::errno::{EACCES, EEXIST, EINVAL, ENOMEM};
+use core::ops::Range;
+use haisuli_abi::errno::{EACCES, EEXIST, EFAULT, EINVAL, ENOMEM};
 use haisuli_abi::mman::{VM_DEVICE, VM_EXEC, VM_USER, VM_WRITE};
 
 /// The bits of an address below its page: the offset in the page.
@@ -429,34 +430,151 @@ fn describe(e: u64) -> u64 {
     Paging::target(e) | flags
 }
 
-/// Writes the mapped pages of `[from, to)` in `space` to `out`, as `[address, mapping]` pairs,
-/// lowest first; returns how many.
-pub(crate) fn mappings(space: AddressSpace, from: u64, to: u64, out: &mut [[u64; 2]]) -> usize {
-    let from = from.max(USER_BASE) & !PAGE_OFFSET;
-    let to = to.min(USER_LIMIT);
-    let mut n = 0;
-    let _serialised = lock(space);
-    let mut va = from;
-    'pages: while va < to && n < out.len() {
-        // Skip whole tables that are missing.
-        let mut t = space.0;
+/// Entries of a page table that a scan reads in one go.
+const SCAN: usize = 32;
+const _: () = assert!(TABLE_ENTRIES.is_multiple_of(SCAN));
+
+/// The mapped pages of a range of an address space, lowest first: `(address, page entry)`.
+///
+/// Make it, and use it, with the space's lock held.
+struct MappedPages {
+    space: AddressSpace,
+    /// The page to look at next, and the end of the range.
+    next: u64,
+    end: u64,
+    /// The entries of the `loaded` pages from `first` on.
+    entries: [u64; SCAN],
+    first: u64,
+    loaded: usize,
+}
+
+impl MappedPages {
+    /// The mapped pages of `[from, to)` in `space`, as far as that is user space.
+    fn new(space: AddressSpace, from: u64, to: u64) -> MappedPages {
+        let from = from.max(USER_BASE) & !PAGE_OFFSET;
+        MappedPages {
+            space,
+            next: from,
+            end: to.min(USER_LIMIT),
+            entries: [0; SCAN],
+            first: from,
+            loaded: 0,
+        }
+    }
+
+    /// Reads the entries from `next` on, up to [`SCAN`] of them from one table; or skips the
+    /// addresses of a table that is missing.
+    fn load(&mut self) {
+        let mut t = self.space.0;
         for lvl in 0..PAGE_LEVEL {
-            let e = entry(t, idx(va, lvl));
+            let e = entry(t, idx(self.next, lvl));
             if !Paging::is_present(e) {
                 let span = 1u64 << shift(lvl);
-                va = (va & !(span - 1)).saturating_add(span);
-                continue 'pages;
+                self.next = (self.next & !(span - 1)).saturating_add(span);
+                return;
             }
             t = Paging::target(e);
         }
-        let e = entry(t, idx(va, PAGE_LEVEL));
-        if Paging::is_present(e) {
-            out[n] = [va, describe(e)];
-            n += 1;
+        let i = idx(self.next, PAGE_LEVEL);
+        let wanted = (self.end - self.next).div_ceil(PAGE_SIZE);
+        self.first = self.next;
+        self.loaded = wanted.min((SCAN - i % SCAN) as u64) as usize;
+        phys::read_words(t + ENTRY_SIZE * i as u64, &mut self.entries[..self.loaded]);
+    }
+}
+
+impl Iterator for MappedPages {
+    type Item = (u64, u64);
+
+    fn next(&mut self) -> Option<(u64, u64)> {
+        while self.next < self.end {
+            let at = (self.next - self.first) / PAGE_SIZE;
+            if at >= self.loaded as u64 {
+                self.load();
+                continue;
+            }
+            let (va, e) = (self.next, self.entries[at as usize]);
+            self.next += PAGE_SIZE;
+            if Paging::is_present(e) {
+                return Some((va, e));
+            }
         }
-        va += PAGE_SIZE;
+        None
+    }
+}
+
+/// Writes the mapped pages of `[from, to)` in `space` to `out`, as `[address, mapping]` pairs,
+/// lowest first; returns how many.
+pub(crate) fn mappings(space: AddressSpace, from: u64, to: u64, out: &mut [[u64; 2]]) -> usize {
+    let _serialised = lock(space);
+    let mut n = 0;
+    for (slot, (va, e)) in out.iter_mut().zip(MappedPages::new(space, from, to)) {
+        *slot = [va, describe(e)];
+        n += 1;
     }
     n
+}
+
+/// Copies the memory mapped in `[virt, end)` of `from` to the same addresses of `to`, with the
+/// same protection, into free frames from `list`, which the page tables that `to` needs come from
+/// too; zeroes the words of `list` that it takes.
+///
+/// Returns the address to go on from: `end`, or the first page that `list` had no frame left for.
+///
+/// It keeps both address spaces locked throughout, which `list` bounds: another CPU that changes
+/// one of them, or copies to or from its memory, waits.
+pub(crate) fn copy_pages(
+    from: AddressSpace,
+    to: AddressSpace,
+    virt: u64,
+    end: u64,
+    list: &mut [u64],
+) -> Result<u64, i64> {
+    if from == to {
+        return Err(-EINVAL);
+    }
+    let mut unused = list.iter_mut().filter(|f| **f != 0);
+    // The next frame that `claim` gets from the frame table.
+    let mut take = |claim: fn(u64) -> bool| unused.find(|f| claim(**f)).map(core::mem::take);
+    let _serialised = lock_both(from, to);
+    // The page-level table of `to` in use, and the addresses it maps.
+    let mut current = None;
+    let mut stopped = Ok(end);
+    for (va, e) in MappedPages::new(from, virt, end) {
+        if Paging::is_device(e) {
+            continue;
+        }
+        let span = va >> shift(PAGE_LEVEL - 1);
+        let table = match current {
+            Some((s, table)) if s == span => table,
+            _ => match page_table_for(to, va, &mut || take(frames::take_table)) {
+                Ok(table) => {
+                    current = Some((span, table));
+                    table
+                }
+                Err(_) => {
+                    stopped = Ok(va);
+                    break;
+                }
+            },
+        };
+        if Paging::is_present(entry(table, idx(va, PAGE_LEVEL))) {
+            stopped = Err(-EEXIST);
+            break;
+        }
+        let Some(frame) = take(|f| frames::map_ref(f, true)) else {
+            stopped = Ok(va);
+            break;
+        };
+        phys::copy(frame, Paging::target(e), PAGE_SIZE as usize);
+        set_entry(
+            table,
+            idx(va, PAGE_LEVEL),
+            Paging::page_entry(frame, Paging::page_prot(e)),
+        );
+    }
+    Paging::sync_tables();
+    stopped
 }
 
 /// Takes address space `space` apart, which nothing uses: unmaps its pages and frees its page
@@ -468,14 +586,8 @@ pub(crate) fn destroy(space: AddressSpace, freed: &mut [u64]) -> usize {
     let _serialised = lock(space);
     let mut n = 0;
     let root = space.0;
-    for i in Paging::USER_ROOT_ENTRIES {
-        let e = entry(root, i);
-        if Paging::is_present(e) {
-            if n == freed.len() || !destroy_table(Paging::target(e), 1, freed, &mut n) {
-                return n;
-            }
-            set_entry(root, i, 0);
-        }
+    if !destroy_entries(root, Paging::USER_ROOT_ENTRIES, 0, freed, &mut n) {
+        return n;
     }
     if n == freed.len() {
         return n;
@@ -485,28 +597,44 @@ pub(crate) fn destroy(space: AddressSpace, freed: &mut [u64]) -> usize {
     n + 1
 }
 
-/// [`destroy`] below the root: empties the table at `table`, at `level`, and frees it; returns
-/// whether it is gone (rather than stopped because `freed` is full).
-fn destroy_table(table: u64, level: usize, freed: &mut [u64], n: &mut usize) -> bool {
-    for i in 0..TABLE_ENTRIES {
-        let e = entry(table, i);
-        if !Paging::is_present(e) {
-            continue;
-        }
-        if *n == freed.len() {
-            return false;
-        }
-        if level == PAGE_LEVEL {
-            if !Paging::is_device(e) && frames::unmap_ref(Paging::target(e)) {
-                freed[*n] = Paging::target(e);
-                *n += 1;
+/// Empties the `entries` of the table at `table`, at `level`, and frees what they map; returns
+/// whether it is done (rather than stopped because `freed` is full).
+fn destroy_entries(
+    table: u64,
+    entries: Range<usize>,
+    level: usize,
+    freed: &mut [u64],
+    n: &mut usize,
+) -> bool {
+    for first in entries.clone().step_by(SCAN) {
+        let mut chunk = [0u64; SCAN];
+        let chunk = &mut chunk[..SCAN.min(entries.end - first)];
+        phys::read_words(table + ENTRY_SIZE * first as u64, chunk);
+        for (i, &e) in (first..).zip(chunk.iter()) {
+            if !Paging::is_present(e) {
+                continue;
             }
-        } else if !destroy_table(Paging::target(e), level + 1, freed, n) {
-            return false;
+            if *n == freed.len() {
+                return false;
+            }
+            if level == PAGE_LEVEL {
+                if !Paging::is_device(e) && frames::unmap_ref(Paging::target(e)) {
+                    freed[*n] = Paging::target(e);
+                    *n += 1;
+                }
+            } else if !destroy_table(Paging::target(e), level + 1, freed, n) {
+                return false;
+            }
+            set_entry(table, i, 0);
         }
-        set_entry(table, i, 0);
     }
-    if *n == freed.len() {
+    true
+}
+
+/// [`destroy`] below the root: empties the table at `table`, at `level`, and frees it; returns
+/// whether it is gone.
+fn destroy_table(table: u64, level: usize, freed: &mut [u64], n: &mut usize) -> bool {
+    if !destroy_entries(table, 0..TABLE_ENTRIES, level, freed, n) || *n == freed.len() {
         return false;
     }
     frames::release_table(table);
@@ -694,22 +822,28 @@ pub(crate) fn copy_user_to_user(
     true
 }
 
-/// Copies `data` into frame `frame` at `offset`, for the memory server: the frame must be its
-/// own, and the copy within the page.
-pub(crate) fn frame_write(frame: u64, offset: u64, data: &[u8]) -> Result<(), i64> {
-    let end = offset.checked_add(data.len() as u64).ok_or(-EINVAL)?;
-    if end > PAGE_SIZE || !frames::is_servers(frame) {
+/// Fills free `frame` with the `len` bytes at user address `src` in `space`, at `offset` (within
+/// the page), and zeros before and after them.
+pub(crate) fn frame_fill(
+    frame: u64,
+    offset: u64,
+    space: AddressSpace,
+    src: u64,
+    len: u64,
+) -> Result<(), i64> {
+    let end = offset + len;
+    if end > PAGE_SIZE || frames::state(frame) != Use::Free {
         return Err(-EINVAL);
     }
-    phys::write(frame + offset, data);
-    Ok(())
-}
-
-/// Copies the page of frame `src` into frame `dst`, for the memory server: both its own.
-pub(crate) fn frame_copy(dst: u64, src: u64) -> Result<(), i64> {
-    if !frames::is_servers(dst) || !frames::is_servers(src) {
-        return Err(-EINVAL);
+    phys::zero(frame, offset as usize);
+    let mut done = 0;
+    while done < len {
+        let va = src.checked_add(done).ok_or(-EFAULT)?;
+        let n = (len - done).min(page_rest(va));
+        let to = frame + offset + done;
+        with_page(space, va, false, |pa| phys::copy(to, pa, n as usize)).ok_or(-EFAULT)?;
+        done += n;
     }
-    phys::copy(dst, src, PAGE_SIZE as usize);
+    phys::zero(frame + end, (PAGE_SIZE - end) as usize);
     Ok(())
 }

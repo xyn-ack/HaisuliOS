@@ -68,6 +68,7 @@ fn this_cpu() -> &'static PerCpu {
 }
 
 /// The index of the CPU this code runs on.
+#[inline(always)] // A load or two, on every path through the kernel.
 pub(crate) fn index() -> usize {
     this_cpu().index.load(Ordering::Relaxed) as usize
 }

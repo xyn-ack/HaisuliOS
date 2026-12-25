@@ -310,11 +310,10 @@ pub mod nr {
     /// in [`device`](super::device)) at `addr` in `space`, whose task must have been granted
     /// it ([`DEVICE_GRANT`]); `spares` as for [`VM_MAP`]. Returns how many pages it mapped.
     pub const VM_MAP_DEVICE: u64 = 0x1026;
-    /// `(frame, offset, buf, len)`: copies `buf[..len]` into frame `frame` at `offset` (within
-    /// the page). The frame must be free or mapped.
+    /// `(frames, count, offset, buf, len)`: fills the `count` frames at `frames` (at most
+    /// [`VM_LIST`](super::mman::VM_LIST)), which must be free, as if they were one stretch of
+    /// memory: with `buf[..len]` at `offset`, and zeros before and after it.
     pub const FRAME_WRITE: u64 = 0x1027;
-    /// `(dst, src)`: copies the page of frame `src` into frame `dst` (both free or mapped).
-    pub const FRAME_COPY: u64 = 0x1028;
     /// `(out, cap)`: writes the ranges of free frames, `[start, end)` pairs of physical
     /// addresses, to `out` (at most `cap` ranges), and returns how many. At boot, that is the
     /// memory the kernel handed to the memory server.
@@ -328,6 +327,16 @@ pub mod nr {
     pub const MODULE_READ: u64 = 0x102B;
     /// `(tid)`: the address space of task `tid`.
     pub const TASK_SPACE: u64 = 0x102C;
+    /// `(from, to, addr, end, frames, count)`: copies the memory mapped in `[addr, end)` of
+    /// address space `from` to the same addresses of `to`, page by page, with the same
+    /// protection; device registers are left out.
+    ///
+    /// The copies, and the page tables that `to` needs for them, take the free frames that the
+    /// `count` words at `frames` list (0 for none; at most [`VM_LIST`](super::mman::VM_LIST)):
+    /// the kernel zeroes the words it took. Returns the address to go on from with more
+    /// frames, or `end` when everything is copied. A page that `to` has mapped already fails
+    /// with `-EEXIST`; what was copied before it stays.
+    pub const VM_COPY: u64 = 0x102D;
 }
 
 /// The flags of [`nr::CLONE`] (Linux values).
@@ -476,6 +485,9 @@ pub mod mman {
     /// [`VM_PROTECT`](super::nr::VM_PROTECT) handles (more is `-EINVAL`): the kernel works
     /// through them with interrupts disabled.
     pub const VM_BATCH: usize = 512;
+    /// The most frames that one [`VM_COPY`](super::nr::VM_COPY) or
+    /// [`FRAME_WRITE`](super::nr::FRAME_WRITE) takes (more is `-EINVAL`).
+    pub const VM_LIST: usize = 128;
     /// [`VM_WALK`](super::nr::VM_WALK): the page is writable.
     pub const VM_WRITE: u64 = 1 << 0;
     /// [`VM_WALK`](super::nr::VM_WALK): the page is executable.

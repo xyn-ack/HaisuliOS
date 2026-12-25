@@ -38,8 +38,8 @@ use haisuli_rt::abi::exec::{self, ARG_MAX};
 use haisuli_rt::abi::fcntl::O_RDONLY;
 use haisuli_rt::abi::mm::*;
 use haisuli_rt::abi::mman::{
-    MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE, MAP_SHARED, PROT_EXEC, PROT_READ, PROT_WRITE, VM_DEVICE,
-    VM_EXEC, VM_FLAGS, VM_SPARES, VM_USER, VM_WRITE, VM_ZERO,
+    MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE, MAP_SHARED, PROT_EXEC, PROT_READ, PROT_WRITE, VM_EXEC,
+    VM_SPARES, VM_USER, VM_WRITE, VM_ZERO,
 };
 use haisuli_rt::abi::{message, svc, ProgramImage, IMAGE_LEN, PROC_NAME_LEN};
 use haisuli_rt::abi::{KMSG_SPACE_FREE, PID_KERNEL};
@@ -61,6 +61,11 @@ const MAX_SPACES: usize = 40;
 const FILE_MAX: usize = 128 * 1024;
 /// Pages handled in one go (mapping, unmapping, copying).
 const BATCH: usize = 64;
+// So that a segment's bytes, and the arguments, fit in one go wherever in a page they start.
+const _: () = assert!(FILE_MAX < (BATCH - 1) * PAGE as usize && ARGS_SPACE <= BATCH as u64 * PAGE);
+/// The widest gap between two areas that one `vm_copy` spans (the kernel looks for memory in it):
+/// what a page table maps.
+const COPY_GAP: u64 = 2 << 20;
 /// Every protection bit that `mmap` and `mprotect` know.
 const PROT_ALL: u64 = PROT_READ | PROT_WRITE | PROT_EXEC;
 /// Pages that a page fault gives memory to at once: the aligned window of them around the page
@@ -133,8 +138,6 @@ pub(crate) struct Buffers {
     block: [u8; ARG_MAX],
     /// The top of the initial stack.
     stack: [u8; ARGS_SPACE as usize],
-    /// One page being built.
-    page: [u8; PAGE as usize],
 }
 
 impl Buffers {
@@ -142,7 +145,6 @@ impl Buffers {
         file: [0; FILE_MAX],
         block: [0; ARG_MAX],
         stack: [0; ARGS_SPACE as usize],
-        page: [0; PAGE as usize],
     };
 }
 
@@ -244,17 +246,47 @@ impl Server {
         Ok(())
     }
 
-    /// Maps a fresh frame holding `content` at page `addr` of space `i`, with `prot`.
-    fn map_page(&mut self, i: usize, addr: u64, content: &[u8], prot: u64) -> Result<(), i64> {
-        let (root, privileged) = (self.spaces[i].root, self.spaces[i].privileged);
-        let frame = self.frames.take(privileged).ok_or(-ENOMEM)?;
-        if sys::frame_write(frame, 0, content).is_err()
-            || self.map_frames(root, addr, &[frame], prot).is_err()
-        {
-            self.frames.give(frame);
-            return Err(-ENOMEM);
+    /// Fills `out` with fresh frames, as many as there are; returns how many.
+    fn take_frames(&mut self, out: &mut [u64], reserved: bool) -> usize {
+        let mut n = 0;
+        for slot in out {
+            match self.frames.take(reserved) {
+                Some(f) => *slot = f,
+                None => break,
+            }
+            n += 1;
         }
-        Ok(())
+        n
+    }
+
+    /// Takes back the frames in `list` that are still there (the kernel zeroes the words of the
+    /// ones it takes).
+    fn give_frames(&mut self, list: &[u64]) {
+        for &f in list.iter().filter(|&&f| f != 0) {
+            self.frames.give(f);
+        }
+    }
+
+    /// Gives the pages of space `i` that hold `[addr, addr + content.len())` memory, with
+    /// `content` there and zeros around it, and protection `prot`: at most [`BATCH`] pages.
+    fn map_content(&mut self, i: usize, addr: u64, content: &[u8], prot: u64) -> Result<(), i64> {
+        let (root, privileged) = (self.spaces[i].root, self.spaces[i].privileged);
+        let first = addr & !(PAGE - 1);
+        let offset = addr - first;
+        let pages = (offset + content.len() as u64).div_ceil(PAGE) as usize;
+        let mut frames = [0u64; BATCH];
+        let frames = frames.get_mut(..pages).ok_or(-ENOMEM)?;
+        let mapped = if self.take_frames(frames, privileged) < pages
+            || sys::frame_write(frames, offset, content).is_err()
+        {
+            Err(0)
+        } else {
+            self.map_frames(root, first, frames, prot)
+        };
+        mapped.map_err(|done| {
+            self.give_frames(&frames[done..]);
+            -ENOMEM
+        })
     }
 
     /// Unmaps the pages of `[start, end)` in address space `root` that have memory, and takes
@@ -297,7 +329,6 @@ impl Server {
         file: &[u8],
         args: &Args<'_>,
         privileged: bool,
-        bufs_page: &mut [u8; PAGE as usize],
         bufs_stack: &mut [u8; ARGS_SPACE as usize],
     ) -> Result<ProgramImage, i64> {
         let elf = Elf::parse(file)?;
@@ -315,20 +346,10 @@ impl Server {
                     prot: s.prot,
                     kind: Kind::Image,
                 })?;
-                let data_end = s.vaddr + s.filesz;
-                let mut page = start;
-                while page < end {
-                    let lo = page.max(s.vaddr);
-                    let hi = (page + PAGE).min(data_end);
-                    if lo < hi {
-                        bufs_page.fill(0);
-                        let from = (s.offset + (lo - s.vaddr)) as usize;
-                        let len = (hi - lo) as usize;
-                        bufs_page[(lo - page) as usize..(lo - page) as usize + len]
-                            .copy_from_slice(&file[from..from + len]);
-                        self.map_page(i, page, &bufs_page[..], s.prot)?;
-                    }
-                    page += PAGE;
+                if s.filesz > 0 {
+                    let from = s.offset as usize;
+                    let content = &file[from..from + s.filesz as usize];
+                    self.map_content(i, s.vaddr, content, s.prot)?;
                 }
             }
             // The heap starts empty, right above the image.
@@ -344,13 +365,8 @@ impl Server {
                 kind: Kind::Stack,
             })?;
             let args_base = layout::STACK_TOP - ARGS_SPACE;
-            for k in 0..ARGS_SPACE / PAGE {
-                let page = args_base + k * PAGE;
-                let at = (k * PAGE) as usize;
-                if page + PAGE > (sp & !(PAGE - 1)) {
-                    self.map_page(i, page, &bufs_stack[at..at + PAGE as usize], rw)?;
-                }
-            }
+            let used = sp & !(PAGE - 1);
+            self.map_content(i, used, &bufs_stack[(used - args_base) as usize..], rw)?;
             Ok::<(), i64>(())
         })();
         if let Err(e) = built {
@@ -395,15 +411,7 @@ impl Server {
             }
             let started = exec::build(name, &[name], &[], &mut bufs.block)
                 .and_then(|len| Args::parse(&bufs.block[..len]))
-                .and_then(|args| {
-                    self.build(
-                        &bufs.file[..size],
-                        &args,
-                        true,
-                        &mut bufs.page,
-                        &mut bufs.stack,
-                    )
-                })
+                .and_then(|args| self.build(&bufs.file[..size], &args, true, &mut bufs.stack))
                 .and_then(|image| {
                     sys::task_spawn(&image, exec::PRIVILEGED).map_err(|e| {
                         self.destroy(image.space);
@@ -526,13 +534,7 @@ impl Server {
             Err(e) => return e,
         };
         let privileged = flags & exec::PRIVILEGED != 0;
-        let image = match self.build(
-            &bufs.file[..size],
-            &args,
-            privileged,
-            &mut bufs.page,
-            &mut bufs.stack,
-        ) {
+        let image = match self.build(&bufs.file[..size], &args, privileged, &mut bufs.stack) {
             Ok(image) => image,
             Err(e) => return e,
         };
@@ -574,31 +576,49 @@ impl Server {
         let privileged = self.spaces[to].privileged;
         self.spaces[to].brk_start = self.spaces[from].brk_start;
         self.spaces[to].brk = self.spaces[from].brk;
-        let areas = self.spaces[from];
-        for area in areas.areas().iter().filter(|a| a.kind != Kind::Device) {
+        let copied = self.spaces[from];
+        for area in copied.areas().iter().filter(|a| a.kind != Kind::Device) {
             self.spaces[to].insert(*area)?;
-            let mut at = area.start;
-            while at < area.end {
-                let mut found = [[0u64; 2]; BATCH];
-                let n = sys::vm_walk(from_root, at, area.end, &mut found).map_err(|e| -e.0)?;
-                if n == 0 {
-                    break;
+        }
+        // Whatever has memory lies in an area. Areas that are close together go in one call; the
+        // kernel leaves out the devices' registers among them.
+        let near = |a: &Area, b: &Area| b.start - a.end <= COPY_GAP;
+        let mut frames = [0u64; BATCH];
+        let mut result = Ok(());
+        for stretch in copied.areas().chunk_by(near) {
+            let (start, end) = (stretch[0].start, stretch[stretch.len() - 1].end);
+            result = self.copy_pages(from_root, to_root, start, end, &mut frames, privileged);
+            if result.is_err() {
+                break;
+            }
+        }
+        self.give_frames(&frames);
+        result
+    }
+
+    /// Copies the pages of `[at, end)` that have memory in address space `from` into address space
+    /// `to`. `frames` holds the fresh frames that are ready for it; what it leaves is the
+    /// caller's.
+    fn copy_pages(
+        &mut self,
+        from: u64,
+        to: u64,
+        mut at: u64,
+        end: u64,
+        frames: &mut [u64],
+        reserved: bool,
+    ) -> Result<(), i64> {
+        while at < end {
+            for slot in frames.iter_mut().filter(|f| **f == 0) {
+                match self.frames.take(reserved) {
+                    Some(f) => *slot = f,
+                    None => break,
                 }
-                for &[addr, mapping] in &found[..n] {
-                    if mapping & VM_DEVICE != 0 {
-                        continue;
-                    }
-                    let frame = self.frames.take(privileged).ok_or(-ENOMEM)?;
-                    let copied = sys::frame_copy(frame, mapping & !VM_FLAGS).is_ok()
-                        && self
-                            .map_frames(to_root, addr, &[frame], prot_of(mapping))
-                            .is_ok();
-                    if !copied {
-                        self.frames.give(frame);
-                        return Err(-ENOMEM);
-                    }
-                }
-                at = found[n - 1][0] + PAGE;
+            }
+            let none = frames.iter().all(|&f| f == 0);
+            at = sys::vm_copy(from, to, at, end, frames).map_err(|e| -e.0)?;
+            if none && at < end {
+                return Err(-ENOMEM);
             }
         }
         Ok(())
@@ -607,7 +627,7 @@ impl Server {
     // ---- The memory calls ------------------------------------------------------------------
 
     /// A page fault at `addr` in space `i` (`access`: `FAULT_*`): gives the page memory if its
-    /// area allows the access, and the pages around it that have none yet (see
+    /// area allows the access, and the pages around it, up to the next ones that have some (see
     /// [`FAULT_AROUND`]); otherwise (or without memory) the process dies.
     fn fault(&mut self, i: usize, addr: u64, access: u64) -> i64 {
         let Some(area) = self.spaces[i].find(addr) else {
@@ -640,58 +660,30 @@ impl Server {
                 -EFAULT
             };
         }
-        // The page that faulted first; its neighbours only while memory is plentiful.
-        let mut pages = [0u64; FAULT_AROUND as usize];
-        let mut count = 0;
-        pages[count] = page;
-        count += 1;
-        let mut at = start;
-        while at < end {
-            if at != page && !found[..n].iter().any(|p| p[0] == at) {
-                pages[count] = at;
-                count += 1;
-            }
-            at += PAGE;
+        // The pages without memory on both sides of it, only while memory is plentiful.
+        let (mut first, mut last) = (page, page);
+        if self.frames.free_count() > frames::RESERVE + 2 * FAULT_AROUND as usize {
+            let below = found[..n].iter().rfind(|p| p[0] < page);
+            let above = found[..n].iter().find(|p| p[0] > page);
+            first = below.map_or(start, |p| p[0] + PAGE);
+            last = above.map_or(end, |p| p[0]) - PAGE;
         }
         let mut frames = [0u64; FAULT_AROUND as usize];
-        let mut got = 0;
-        for slot in frames.iter_mut().take(count) {
-            if got > 0 && self.frames.free_count() <= frames::RESERVE + FAULT_AROUND as usize {
-                break;
-            }
-            match self.frames.take(privileged) {
-                Some(f) => {
-                    *slot = f;
-                    got += 1;
-                }
-                None => break,
-            }
-        }
-        if got == 0 {
-            log(format_args!(
-                "[mm] out of memory: no page for {:#x} ({} frames free)",
-                addr,
-                self.frames.free_count()
-            ));
-            return -ENOMEM;
-        }
-        for k in 0..got {
-            if self
-                .map_frames(root, pages[k], &frames[k..=k], area.prot | VM_ZERO)
-                .is_err()
-            {
-                for &f in &frames[k..got] {
-                    self.frames.give(f);
-                }
-                if k == 0 {
-                    log(format_args!(
-                        "[mm] out of memory: no page table for {:#x} ({} frames free)",
-                        addr,
-                        self.frames.free_count()
-                    ));
-                    return -ENOMEM;
-                }
-                break;
+        let frames = &mut frames[..((last - first) / PAGE + 1) as usize];
+        let mapped = if self.take_frames(frames, privileged) < frames.len() {
+            Err(0)
+        } else {
+            self.map_frames(root, first, frames, area.prot | VM_ZERO)
+        };
+        if let Err(done) = mapped {
+            self.give_frames(&frames[done..]);
+            if page >= first + done as u64 * PAGE {
+                log(format_args!(
+                    "[mm] out of memory: no page for {:#x} ({} frames free)",
+                    addr,
+                    self.frames.free_count()
+                ));
+                return -ENOMEM;
             }
         }
         0

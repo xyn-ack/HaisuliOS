@@ -13,7 +13,7 @@
 //! memory isolated whatever the memory server asks for: user space can only ever map frames that
 //! are the memory server's ([`Use::Free`] or [`Use::Mapped`]), never the kernel's own or a page
 //! table; a frame that is mapped somewhere is never lent out as a page table; and the memory
-//! server can only write frames that are its own. Each record changes with one atomic
+//! server can only fill frames that are free. Each record changes with one atomic
 //! compare-and-swap, so CPUs need no lock for it.
 
 use crate::arch::phys;
@@ -159,11 +159,6 @@ pub(crate) fn unmap_ref(frame: u64) -> bool {
         Some(Use::Mapped(n)) => n == 1,
         _ => panic!("frame {:#x} is not mapped", frame),
     }
-}
-
-/// Whether `frame` is the memory server's (free, or mapped into user space): what it may write.
-pub(crate) fn is_servers(frame: u64) -> bool {
-    matches!(state(frame), Use::Free | Use::Mapped(_))
 }
 
 /// Records the RAM that the boot loader describes: every frame of it that holds nothing (not
