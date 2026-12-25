@@ -34,6 +34,8 @@
 //!   does not reply again.
 //! - `fair`: a client and a server that hand the CPU to each other all the time, and programs
 //!   that only compute, all get their turns.
+//! - `spaces`: more processes than a CPU has address space ids hand it to each other all the time,
+//!   and each always finds its own memory at an address that all of them use.
 //! - `log N`: writes `N` numbered lines to the kernel's log without a pause, for the test to look
 //!   for (`test_servers.py`).
 //! - `exec`: what `execve` keeps and what it resets, and that a failed `execve` returns.
@@ -157,6 +159,7 @@ fn main(info: haisuli_rt::StartInfo) -> i32 {
         "ipc-message" => ipc_message(&mut c),
         "ipc-reply-recv" => ipc_reply_recv(&mut c),
         "fair" => fair(&mut c),
+        "spaces" => spaces(&mut c),
         "log" => {
             let Some(n) = parse(args.next()) else {
                 println!("usage: probe_test log N");
@@ -1143,6 +1146,38 @@ fn exec_stage2(c: &mut Checks, info: haisuli_rt::StartInfo) {
             format_args!("{}: {:?}", what, r),
         );
     }
+}
+
+/// `spaces`: every process sees its own memory, however often the CPU changes address spaces.
+fn spaces(c: &mut Checks) {
+    /// More than the kernel's 8 ids per CPU (`IDS` in `kernel/tlb.rs`), and few enough for its
+    /// 16 tasks.
+    const PROCESSES: u32 = 10;
+    const ROUNDS: u32 = 2000;
+    /// At the same address in every process, in a page that `fork` copied.
+    static MINE: AtomicU32 = AtomicU32::new(u32::MAX);
+    let mut children = [None; PROCESSES as usize];
+    for (i, child) in (0..PROCESSES).zip(children.iter_mut()) {
+        *child = fork_child(c, || {
+            for round in 0..ROUNDS {
+                let value = i * ROUNDS + round;
+                MINE.store(value, Ordering::Relaxed);
+                sys::sched_yield();
+                if MINE.load(Ordering::Relaxed) != value {
+                    return CHILD_FAILED;
+                }
+            }
+            CHILD_OK
+        });
+    }
+    let mut good = 0;
+    for pid in children.into_iter().flatten() {
+        good += u32::from(sys::waitpid(pid as i64, 0) == Ok((pid, exited(CHILD_OK))));
+    }
+    c.check(
+        good == PROCESSES,
+        format_args!("{} of {} processes kept their memory", good, PROCESSES),
+    );
 }
 
 /// `log N`: numbered lines in the kernel's log.

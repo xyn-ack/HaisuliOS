@@ -130,9 +130,13 @@ pub(crate) trait PageTables {
     fn kernel_root() -> u64;
     /// Gives the new, zeroed root table at `root` the kernel's part of every address space.
     fn init_root(root: u64);
-    /// Makes `root` this CPU's address space (unless it is already). The CPU forgets the
-    /// translations of the address space it had before.
-    fn activate(root: u64);
+    /// Whether the CPUs tag translations with the id of their address space, so that they can
+    /// keep those of several.
+    fn has_ids() -> bool;
+    /// Makes `root` this CPU's address space, with id `id` (small; 0 unless
+    /// [`has_ids`](Self::has_ids)). Unless `keep`, the CPU forgets the translations it has with
+    /// that id; without ids, all of them.
+    fn activate(root: u64, id: u64, keep: bool);
 
     /// Whether [`invalidate_everywhere`](Self::invalidate_everywhere) reaches every CPU by
     /// itself (a broadcast, as on arm64). Otherwise the kernel interrupts each CPU that uses an
@@ -141,9 +145,9 @@ pub(crate) trait PageTables {
     const BROADCAST_INVALIDATION: bool;
     /// Makes the page-table changes made so far visible to every CPU's table walker.
     fn sync_tables();
-    /// Makes this CPU forget its translations of user addresses.
+    /// Makes this CPU forget the translations of its address space.
     fn invalidate_local();
-    /// Makes every CPU forget its translations of user addresses; only if
+    /// Makes every CPU forget its translations, of every address space; only if
     /// [`BROADCAST_INVALIDATION`](Self::BROADCAST_INVALIDATION).
     fn invalidate_everywhere();
 }

@@ -90,7 +90,8 @@ pub(crate) fn empty_root() -> u64 {
 /// Leaves the boot code's identity map behind: `TTBR0_EL1` holds the empty root from now on,
 /// until the CPU runs a thread.
 pub(crate) fn drop_identity_map() {
-    cpu::set_user_root(empty_root());
+    cpu::set_user_root(empty_root(), 0, true);
+    cpu::invalidate_all_local(); // The identity map's translations are global: they have no ASID.
 }
 
 /// The arm64 page-table format.
@@ -177,10 +178,15 @@ impl PageTables for Paging {
         // The kernel is in TTBR1_EL1: a new root has nothing to share.
     }
 
-    fn activate(root: u64) {
-        if cpu::user_root() != root {
-            cpu::set_user_root(root);
-        }
+    // ASIDs, of at least 8 bits (TCR_EL1.AS = 0). The kernel gives each CPU's ids out separately,
+    // so an ASID can mean another address space on another CPU: the CPUs may not share
+    // translations, which they do only if TTBR0_EL1.CnP is set, and it never is.
+    fn has_ids() -> bool {
+        true
+    }
+
+    fn activate(root: u64, id: u64, keep: bool) {
+        cpu::set_user_root(root, id, keep);
     }
 
     // `TLBI VMALLE1IS` reaches every CPU.

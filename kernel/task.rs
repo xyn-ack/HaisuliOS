@@ -2007,9 +2007,15 @@ pub(crate) fn return_to_user(f: &mut UserContext, nr: Option<u64>) {
     // Only if something concerns this CPU's thread. (What comes after this looks interrupts the
     // CPU as soon as it is in user mode.)
     let attention = &ATTENTION[percpu::index()];
-    if !attention.load(Ordering::Relaxed) || !attention.swap(false, Ordering::Acquire) {
-        return;
+    if attention.load(Ordering::Relaxed) && attention.swap(false, Ordering::Acquire) {
+        attend(f, nr);
     }
+}
+
+/// [`return_to_user`], when something concerns this CPU's thread. On its own, so that the way back
+/// from most system calls need not save the registers that this uses.
+#[inline(never)]
+fn attend(f: &mut UserContext, nr: Option<u64>) {
     let up = loop {
         let before = {
             let mut t = table();

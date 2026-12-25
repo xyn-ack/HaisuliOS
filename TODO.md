@@ -90,7 +90,6 @@ Left for later, on arm64 (none of it matters on QEMU's `virt` as the tests run i
   them, without cache maintenance, which QEMU does not need but real hardware does.
 - Up to 1 GiB of RAM (the boot tables map 2 GiB of physical memory); one GIC redistributor
   region; the device tree's `/memreserve/` and memory nodes, but no `reserved-memory` node.
-- No address space ids: every switch of address space flushes the CPU's TLB.
 - QEMU's exit status on power-off is always 0 (PSCI `SYSTEM_OFF` has no code): a kernel panic
   shows in the log only.
 
@@ -108,7 +107,6 @@ Known limitations (see the README) that are worth fixing on the way:
 - The shell: double quotes, `;` and pipes.
 - Memory: another frame allocator (a buddy allocator, for contiguous runs of frames) behind the
   memory server's `FrameAllocator`; the boot modules' memory back to the memory server once they
-  are loaded; address space ids (so that switching address spaces need not forget every
-  translation, and shootdowns can be narrower); the file system's fixed 8 MiB
-  pool, when the file system moves to user space.
+  are loaded; narrower shootdowns (a page, rather than all of an address space's translations);
+  the file system's fixed 8 MiB pool, when the file system moves to user space.
 - The memory server is trusted and cannot be restarted: the kernel panics if it ends.

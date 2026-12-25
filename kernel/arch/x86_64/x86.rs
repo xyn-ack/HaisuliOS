@@ -112,6 +112,8 @@ flags! {
     pub(crate) enum Cr4: u32 {
         /// PAE: 64-bit page-table entries; required for long mode.
         PhysicalAddressExtension = 1 << 5,
+        /// PCIDE: CR3 holds a process-context identifier, which tags translations.
+        ProcessContextIds = 1 << 17,
     }
 }
 

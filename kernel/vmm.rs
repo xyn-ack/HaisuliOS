@@ -151,8 +151,7 @@ pub(crate) fn current() -> AddressSpace {
 
 /// Makes `space` this CPU's address space (unless it is already).
 pub(crate) fn switch(space: AddressSpace) {
-    tlb::activate(space.0);
-    Paging::activate(space.0);
+    tlb::switch(space.0);
 }
 
 // ---- Building page tables ---------------------------------------------------------------------
@@ -583,6 +582,8 @@ pub(crate) fn copy_pages(
 /// It stops when `freed` is full, and goes on from there the next time. The root comes last: the
 /// space is gone once it is listed.
 pub(crate) fn destroy(space: AddressSpace, freed: &mut [u64]) -> usize {
+    // Before a frame is free: a CPU may still have translations from when it used the space.
+    tlb::forget_unused(space.0, None);
     let _serialised = lock(space);
     let mut n = 0;
     let root = space.0;

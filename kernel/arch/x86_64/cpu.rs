@@ -4,7 +4,8 @@
 //!
 //! Privileged x86_64 instructions, each behind a safe interface whose restrictions make it safe.
 
-use super::x86::Msr;
+use super::x86::{Cr4, Msr};
+use crate::arch::PageTables;
 use core::arch::asm;
 use core::sync::atomic::AtomicU64;
 use haisuli_abi::uart16550;
@@ -119,31 +120,77 @@ pub(crate) fn fault_address() -> u64 {
     v
 }
 
-/// Switches to the page tables at physical address `pml4` (CR3).
+/// CR3 bit 63: keep the translations of the PCID that is loaded (only with CR4.PCIDE).
+const CR3_KEEP: u64 = 1 << 63;
+/// The bits of CR3 that hold the PCID (with CR4.PCIDE).
+const CR3_PCID: u64 = 0xFFF;
+
+/// Switches to the page tables at physical address `pml4`, with PCID `pcid` (CR3).
+///
+/// Unless `keep`, the CPU forgets the translations it has with that PCID.
 ///
 /// The tables themselves are maintained by [`crate::vmm`], which always
 /// installs the shared kernel mapping.
 ///
 /// # Panics
 ///
-/// Panics unless [`super::phys::is_page_table_root`] accepts `pml4`.
-pub(crate) fn set_page_table(pml4: u64) {
+/// Panics unless [`super::phys::is_page_table_root`] accepts `pml4`; or if `pcid` is not a PCID,
+/// or it or `keep` is set, while the CPU does not use PCIDs.
+pub(crate) fn set_page_table(pml4: u64, pcid: u64, keep: bool) {
     assert!(
         super::phys::is_page_table_root(pml4),
         "not a page table: {:#x}",
         pml4
     );
-    // SAFETY: `pml4` is the boot page table or an allocator-owned frame
-    // prepared by `vmm`, both of which map the kernel identically.
-    unsafe { asm!("mov cr3, {}", in(reg) pml4, options(nostack, preserves_flags)) };
+    assert!(
+        pcid <= CR3_PCID && (super::paging::Paging::has_ids() || (pcid == 0 && !keep)),
+        "not a PCID: {}",
+        pcid
+    );
+    let cr3 = pml4 | pcid | if keep { CR3_KEEP } else { 0 };
+    // SAFETY: `pml4` is the boot page table or an allocator-owned frame prepared by `vmm`, both
+    // of which map the kernel identically: so it does not matter to the kernel which
+    // translations the CPU keeps ([`crate::tlb`] sees to the user's). The other bits are ones
+    // that the CPU accepts, as just checked.
+    unsafe { asm!("mov cr3, {}", in(reg) cr3, options(nostack, preserves_flags)) };
 }
 
-/// The page tables this CPU uses (CR3).
-pub(crate) fn page_table() -> u64 {
-    let v: u64;
+/// Makes this CPU forget the translations of the page tables it uses (with their PCID).
+pub(crate) fn reload_page_table() {
+    // SAFETY: CR3 keeps its value (it reads with `CR3_KEEP` clear); translations that are
+    // forgotten are found again in the same tables.
+    unsafe {
+        asm!(
+            "mov {cr3}, cr3",
+            "mov cr3, {cr3}",
+            cr3 = out(reg) _,
+            options(nostack, preserves_flags),
+        )
+    };
+}
+
+/// Turns on PCIDs (CR4.PCIDE) on this CPU, which must have them.
+///
+/// # Panics
+///
+/// Panics if CR3 already has bits set where the PCID goes: the CPU would refuse.
+pub(crate) fn enable_pcid() {
+    let cr3: u64;
     // SAFETY: Reading CR3 has no side effects.
-    unsafe { asm!("mov {}, cr3", out(reg) v, options(nomem, nostack, preserves_flags)) };
-    v
+    unsafe { asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack, preserves_flags)) };
+    assert!(cr3 & CR3_PCID == 0, "CR3 is {:#x}", cr3);
+    // SAFETY: The CPU is in long mode, has PCIDs (the caller's duty; it faults otherwise) and
+    // uses PCID 0, as just checked. This changes how translations are tagged, not what is mapped.
+    unsafe {
+        asm!(
+            "mov {cr4}, cr4",
+            "or {cr4}, {pcide}",
+            "mov cr4, {cr4}",
+            cr4 = out(reg) _,
+            pcide = const Cr4::ProcessContextIds as u32,
+            options(nostack),
+        )
+    };
 }
 
 // ---- Descriptor tables -------------------------------------------------------

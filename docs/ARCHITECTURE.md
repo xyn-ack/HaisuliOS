@@ -414,7 +414,9 @@ the kernel tells the memory server (`KMSG_SPACE_FREE`), which takes it apart.
 their translations must forget them before the frames can be reused. On arm64 one instruction
 reaches every CPU (`TLBI VMALLE1IS`); on x86_64 the kernel interrupts each CPU that uses the
 address space (the reschedule IPI) and waits until it has invalidated its translations, or moved
-to another address space. A CPU that waits with interrupts disabled (for a lock, for another
+to another address space. A CPU that has used the address space but does not now is not
+interrupted: the address space is struck off its list, so it gets a fresh id when it is used there
+again. The same happens before an address space is taken apart. A CPU that waits with interrupts disabled (for a lock, for another
 CPU) does what it is asked meanwhile, so two CPUs that shoot down at once never wait for each
 other forever.
 
@@ -472,8 +474,13 @@ How the kernel's half gets there is the architecture's business. On x86_64, PML4
 identity map of the first 1 GiB (supervisor only), is shared by every address space, and user
 space is entries 1 to 255. On arm64, user space has `TTBR0_EL1` to itself, one root table per
 address space that starts empty, and the kernel lives in `TTBR1_EL1`: its image and a linear map
-of physical memory (devices uncached) from `0xFFFF_0000_0000_0000` on. There are no address
-space ids yet, so every switch of address space flushes the CPU's TLB.
+of physical memory (devices uncached) from `0xFFFF_0000_0000_0000` on.
+
+**Address space ids.** A CPU tags the translations it caches with an id of their address space (a
+PCID on x86_64, an ASID on arm64), so a switch to a server and back forgets neither side's. Each CPU
+gives out its own ids and remembers its last 8 address spaces (`kernel/tlb.rs`); another one takes
+an old one's id, whose translations are forgotten first. An x86_64 CPU without PCIDs forgets
+everything at every switch, as before (`[kernel] address space ids: none` in the log).
 
 User pages are mapped 4 KiB at a time, and `fork` is a copy of every page (no copy-on-write).
 Memory is never writable and executable at once (W^X): the kernel refuses such mappings

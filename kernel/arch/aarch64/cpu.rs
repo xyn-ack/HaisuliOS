@@ -62,14 +62,6 @@ pub(crate) fn fault_syndrome() -> (u64, u64) {
     (esr, far)
 }
 
-/// The root of the user half of the address space (TTBR0_EL1).
-pub(crate) fn user_root() -> u64 {
-    let v: u64;
-    // SAFETY: Reading TTBR0_EL1 has no side effects.
-    unsafe { asm!("mrs {}, ttbr0_el1", out(reg) v, options(nomem, nostack, preserves_flags)) };
-    v
-}
-
 /// Makes the page-table writes so far visible to the table walkers of every CPU (of the inner
 /// shareable domain).
 pub(crate) fn sync_tables() {
@@ -78,7 +70,7 @@ pub(crate) fn sync_tables() {
 }
 
 /// Makes this CPU forget every translation of EL0 and EL1 (the kernel's are found again).
-pub(crate) fn invalidate_local() {
+pub(crate) fn invalidate_all_local() {
     // SAFETY: Forgetting translations changes no mapping: the tables are walked again.
     unsafe {
         asm!(
@@ -86,6 +78,25 @@ pub(crate) fn invalidate_local() {
             "tlbi vmalle1",
             "dsb nsh",
             "isb",
+            options(nostack, preserves_flags),
+        )
+    };
+}
+
+/// Makes this CPU forget the translations of the ASID in TTBR0_EL1.
+pub(crate) fn invalidate_local() {
+    // SAFETY: As for `invalidate_all_local`. `tlbi aside1` takes the ASID in the bits where
+    // TTBR0_EL1 has it.
+    unsafe {
+        asm!(
+            "dsb ishst",
+            "mrs {asid}, ttbr0_el1",
+            "and {asid}, {asid}, {mask}",
+            "tlbi aside1, {asid}",
+            "dsb nsh",
+            "isb",
+            asid = out(reg) _,
+            mask = const ASID_MASK,
             options(nostack, preserves_flags),
         )
     };
@@ -106,31 +117,40 @@ pub(crate) fn invalidate_everywhere() {
     };
 }
 
-/// Makes `root` the root of the user half of the address space (TTBR0_EL1), and forgets the
-/// translations of the old one.
+/// Where TTBR0_EL1 and `tlbi aside1` have the ASID.
+const ASID_SHIFT: u32 = 48;
+const ASID_MASK: u64 = 0xFFFF << ASID_SHIFT;
+/// ASIDs have at least 8 bits.
+const ASID_MAX: u64 = 0xFF;
+
+/// Makes `root` the root of the user half of the address space, with ASID `asid` (TTBR0_EL1).
+///
+/// Unless `keep`, the CPU forgets the translations it has with that ASID.
 ///
 /// # Panics
 ///
-/// Panics unless [`super::phys::is_page_table_root`] accepts `root`.
-pub(crate) fn set_user_root(root: u64) {
+/// Panics unless [`super::phys::is_page_table_root`] accepts `root`, or if `asid` is not an ASID.
+pub(crate) fn set_user_root(root: u64, asid: u64, keep: bool) {
     assert!(
         super::phys::is_page_table_root(root),
         "not a page table: {:#x}",
         root
     );
+    assert!(asid <= ASID_MAX, "not an ASID: {}", asid);
     // SAFETY: `root` is the kernel's empty root or an allocator frame that `vmm` prepared; they
     // map user space only, and the kernel (in TTBR1_EL1) is unaffected. The `dsb` makes the
-    // tables' last changes visible to the walker first; every translation of the old root goes.
+    // tables' last changes visible to the walker first. Which user translations the CPU keeps is
+    // up to [`crate::tlb`].
     unsafe {
         asm!(
             "dsb ishst",
             "msr ttbr0_el1, {}",
             "isb",
-            "tlbi vmalle1",
-            "dsb nsh",
-            "isb",
-            in(reg) root,
+            in(reg) root | asid << ASID_SHIFT,
             options(nostack, preserves_flags),
         )
     };
+    if !keep {
+        invalidate_local();
+    }
 }

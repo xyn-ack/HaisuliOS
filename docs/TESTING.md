@@ -34,6 +34,11 @@ whole suite on several CPUs: `make check TEST_ARGS="--cpus 4"` passes too.
 `@arch_args(x86_64=(...))` gives a test's machine more QEMU arguments on one architecture, such as
 the `-cpu` that has x2APIC mode: QEMU's default x86_64 CPU does not, a KVM host's usually does.
 
+Address space ids are tested only with KVM: QEMU's emulated x86_64 CPUs have no PCIDs, and its
+emulated arm64 CPUs forget cached translations at every switch, whatever the kernel asks for. So
+a change to `kernel/tlb.rs` needs the default and explicit suites on a KVM host too, with
+`-accel kvm -cpu host` (a wrapper script for `--qemu`).
+
 A test that asks for `n` CPUs may keep them all busy, so it also holds `n` of the host's CPUs
 while it runs (`--cpu-budget`, by default the host's number): the runner never starts more
 emulated CPUs that spin than the host has, which would make every test slow and its timeouts
@@ -53,9 +58,9 @@ traceback and the full console transcript.
 
 What the shell cannot reach, the test program `/bin/probe_test` does: `probe_test CASE` runs one
 case (`restart`, `eintr`, `fault`, `task-exit`, `two-signals`, `pause-race`, `blocked-ignored`,
-`files`, `devices`, `clock`, `ipc-copy`, `ipc-message`, `ipc-reply-recv`, `fair`, `log N`,
-`exec`, `exec-loop N`), prints `ok` or `FAIL` for each check, and exits with status 0 only if
-all passed. `test_probe.py` runs every case.
+`files`, `devices`, `clock`, `ipc-copy`, `ipc-message`, `ipc-reply-recv`, `fair`, `spaces`, `log
+N`, `exec`, `exec-loop N`), prints `ok` or `FAIL` for each check, and exits with status 0 only
+if all passed. `test_probe.py` runs every case.
 
 `/bin/smp_test` does the same for multiple CPUs and threads (`test_smp.py`): `smp_test CASE [N]`,
 where `N` is the machine's number of CPUs, runs one case (`spin`, `threads`, `parallel N`,

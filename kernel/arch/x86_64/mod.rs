@@ -40,7 +40,7 @@ impl Processor for Cpu {
     const NAME: &'static str = "x86_64";
 
     /// Loads the GDT and this CPU's TSS, the IDT (the boot CPU fills it in first: every CPU
-    /// shares it), enables the local APIC (the boot CPU's passes the PICs' interrupts through,
+    /// shares it), turns on address space ids, enables the local APIC (the boot CPU's passes the PICs' interrupts through,
     /// and measures the APIC timer with `wait`), and the `syscall` instruction.
     fn init_cpu(boot_cpu: bool, wait: fn(u32)) {
         gdt::init();
@@ -49,6 +49,7 @@ impl Processor for Cpu {
         } else {
             idt::load();
         }
+        paging::init_cpu(boot_cpu);
         apic::init(boot_cpu);
         if boot_cpu {
             apic::calibrate_timer(wait);

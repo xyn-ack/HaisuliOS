@@ -13,12 +13,40 @@
 use super::x86::PageFlag;
 use super::{boot, cpu, phys};
 use crate::arch::{PageTables, Prot};
+use core::arch::x86_64::__cpuid;
 use core::ops::Range;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 /// The bits of an entry that hold the physical address it points to.
 const ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
 /// Entries per table: 2^[`PageTables::INDEX_BITS`].
 const TABLE_ENTRIES: usize = 512;
+
+/// The CPUID leaf with the feature bits, and the one in ECX that says the CPU has PCIDs.
+const CPUID_FEATURES: u32 = 1;
+const CPUID_PCID: u32 = 1 << 17;
+
+/// Whether the CPUs use PCIDs (process-context identifiers, SDM 4.10.1): the boot CPU decides.
+static PCID: AtomicBool = AtomicBool::new(false);
+
+/// Turns on this CPU's PCIDs, if the boot CPU has them; every CPU calls it once, the boot CPU
+/// first, while it still uses the boot page tables.
+///
+/// # Panics
+///
+/// Panics if the boot CPU has PCIDs and this one does not.
+pub(crate) fn init_cpu(boot_cpu: bool) {
+    let has_pcid = __cpuid(CPUID_FEATURES).ecx & CPUID_PCID != 0;
+    if boot_cpu {
+        PCID.store(has_pcid, Ordering::Relaxed);
+        let ids = if has_pcid { "PCID" } else { "none" };
+        crate::println!("[kernel] address space ids: {}", ids);
+    }
+    if Paging::has_ids() {
+        assert!(has_pcid, "this CPU has no PCIDs, the boot CPU has");
+        cpu::enable_pcid();
+    }
+}
 
 /// The x86_64 page-table format.
 pub(crate) struct Paging;
@@ -87,10 +115,12 @@ impl PageTables for Paging {
         phys::write_u64(root, boot::kernel_pml4_entry());
     }
 
-    fn activate(root: u64) {
-        if cpu::page_table() != root {
-            cpu::set_page_table(root);
-        }
+    fn has_ids() -> bool {
+        PCID.load(Ordering::Relaxed)
+    }
+
+    fn activate(root: u64, id: u64, keep: bool) {
+        cpu::set_page_table(root, id, keep);
     }
 
     // x86 CPUs forget translations only for themselves: the kernel interrupts the others.
@@ -101,8 +131,9 @@ impl PageTables for Paging {
     }
 
     fn invalidate_local() {
-        // Reloading CR3 forgets every translation that is not global, and user pages never are.
-        cpu::set_page_table(cpu::page_table());
+        // Reloading CR3 forgets every translation (with this PCID) that is not global, and user
+        // pages never are.
+        cpu::reload_page_table();
     }
 
     fn invalidate_everywhere() {

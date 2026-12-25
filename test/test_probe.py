@@ -119,6 +119,16 @@ def test_threads_that_call_each_other_share_the_cpu_with_others(sh):
     probe(sh, "fair")
 
 
+@cpus(1)
+def test_more_processes_than_address_space_ids_keep_their_memory_apart(sh):
+    # A CPU keeps the translations of the last few address spaces it ran in: one kept too long
+    # shows a process another one's memory. (QEMU's emulation keeps none: this can fail only with
+    # KVM.)
+    if Config.arch.name == "x86_64":
+        assert re.search(r"\[kernel\] address space ids: (PCID|none)\n", sh.boot_output)
+    probe(sh, "spaces")
+
+
 def test_execve_keeps_and_resets_what_posix_says(sh):
     probe(sh, "exec")
 
