@@ -34,6 +34,8 @@
 //!   does not reply again.
 //! - `fair`: a client and a server that hand the CPU to each other all the time, and programs
 //!   that only compute, all get their turns.
+//! - `log N`: writes `N` numbered lines to the kernel's log without a pause, for the test to look
+//!   for (`test_servers.py`).
 //! - `exec`: what `execve` keeps and what it resets, and that a failed `execve` returns.
 //! - `exec-loop N`: `N` `execve`s in a row: a leak would run out of memory.
 
@@ -155,6 +157,13 @@ fn main(info: haisuli_rt::StartInfo) -> i32 {
         "ipc-message" => ipc_message(&mut c),
         "ipc-reply-recv" => ipc_reply_recv(&mut c),
         "fair" => fair(&mut c),
+        "log" => {
+            let Some(n) = parse(args.next()) else {
+                println!("usage: probe_test log N");
+                return 2;
+            };
+            log_lines(&mut c, n);
+        }
         "exec" => exec(&mut c),
         "exec-stage2" => exec_stage2(&mut c, info),
         "exec-loop" => {
@@ -1134,6 +1143,20 @@ fn exec_stage2(c: &mut Checks, info: haisuli_rt::StartInfo) {
             format_args!("{}: {:?}", what, r),
         );
     }
+}
+
+/// `log N`: numbered lines in the kernel's log.
+fn log_lines(c: &mut Checks, n: u64) {
+    for i in 0..n {
+        let mut line = *b"[probe] line 0000000000 of the log\n";
+        let mut rest = i;
+        for digit in line[13..23].iter_mut().rev() {
+            *digit = b'0' + (rest % 10) as u8;
+            rest /= 10;
+        }
+        sys::debug_log(&line);
+    }
+    c.check(true, format_args!("logged {} lines", n));
 }
 
 /// `exec-loop N [PID]`: `execve`s itself `N` more times, then checks that its

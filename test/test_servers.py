@@ -9,7 +9,7 @@ read, and gives the new one the terminal's foreground process group again.
 """
 import re
 
-from haisuli import PROMPT
+from haisuli import PROMPT, cpus
 
 # The process server's log lines can appear anywhere in the output.
 LOG_LINE = re.compile(r"\[(?:kernel|proc|console)\] [^\n]*\n")
@@ -79,6 +79,27 @@ def test_the_shell_survives_its_console_dying_under_a_read(sh):
     assert_restarted(sh)
     sh.expect(PROMPT)
     assert run(sh, "echo still reading") == "still reading\n"
+
+
+@cpus(2)
+def test_a_starting_console_server_loses_nothing_of_the_log(sh):
+    # The console server sets the UART up while the kernel may be sending through it, on another
+    # CPU: every line of a program that logs all the time comes out whole.
+    lines = 6000
+    pid = console_pid(sh)
+    sh.send(f"probe_test log {lines} &\r")
+    sh.expect("[probe] line 0000000100 ")
+    for _ in range(MAX_QUICK_FAILURES - 1):
+        sh.send(f"kill -9 {pid}\r")
+        sh.expect("[proc] restarting /sbin/console\n")
+        started = sh.expect(RESTARTED)
+        pid = int(re.search(r"started pid (\d+)", RESTARTED.search(started)[0])[1])
+        sh.expect(PROMPT)
+    assert f"[probe] line {lines - 1:010} " not in sh.transcript, "the log ended too soon"
+    sh.expect(f"[probe] line {lines - 1:010} of the log\n", 60)
+    seen = set(re.findall(r"\[probe\] line (\d{10}) of the log\n", sh.transcript))
+    lost = [i for i in range(lines) if f"{i:010}" not in seen]
+    assert not lost, f"{len(lost)} lines of the log are damaged, the first is line {lost[0]}"
 
 
 def test_a_server_that_keeps_dying_is_given_up(sh):

@@ -42,6 +42,12 @@ roadmap are in [TODO.md](TODO.md).
 - The process server logs the end of a process only if its wait status is not 0: a signal, a fault
   or an unsuccessful exit. The serial line made that line most of what a `fork` cost.
 
+### Fixed
+
+- x86_64: a console server that started (at boot, or again) while another CPU wrote to the kernel's
+  log could make it lose a character. The driver set the baud rate again, and a byte sent meanwhile
+  went into the divisor. It now leaves the line's settings to the kernel, as on arm64.
+
 ### Removed
 
 - `ipc_args` (0x101D): the message has what it reported.

@@ -756,7 +756,9 @@ it, cursor-key escape sequences are ignored) until Enter. A `read` then
 returns that line. Ctrl-D on an empty line is end-of-file. Output turns `\n`
 into `\r\n`, and goes out through the kernel's transmitter (`serial_write`):
 the kernel's log shares the line, and on several CPUs the two would otherwise
-cut into each other's lines. The protocol (`OP_WRITE`, `OP_READ`,
+cut into each other's lines. For the same reason the driver leaves the line's
+settings (baud rate, 8N1) as the kernel made them: the kernel may be sending on
+another CPU while the server starts. The protocol (`OP_WRITE`, `OP_READ`,
 `OP_SET_FG_PGRP`) is in `abi/src/lib.rs`.
 
 It is also the *job control terminal*: it remembers a foreground process

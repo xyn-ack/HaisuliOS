@@ -96,21 +96,18 @@ mod uart {
         }
     }
 
-    /// Sets up a 16550: 38400 baud, 8N1, an interrupt for every byte received.
+    /// Sets up a 16550: its receiver, and an interrupt for every byte received.
+    ///
+    /// The kernel's log already uses it (38400 baud, 8N1, with FIFOs), and may be sending while
+    /// this runs, on another CPU: so the line control register and the divisor are left as they
+    /// are. Setting the divisor would turn the data register into half of it meanwhile, and a byte
+    /// that the kernel sends just then would end up there: lost, and the baud rate wrong.
     fn ns16550_init(regs: &Registers) {
-        use uart16550::{
-            FifoControl, InterruptEnable, LineControl, ModemControl, Register, DIVISOR_38400,
-        };
+        use uart16550::{FifoControl, InterruptEnable, ModemControl, Register};
         let write = |reg: Register, value: u8| regs.write8(reg as u64, value);
         write(Register::InterruptEnable, 0); // Interrupts off while configuring.
-        write(Register::LineControl, LineControl::DivisorLatch as u8);
-        let [low, high] = DIVISOR_38400.to_le_bytes();
-        write(Register::DIVISOR_LOW, low);
-        write(Register::DIVISOR_HIGH, high);
-        // 8N1, which also ends DLAB.
-        write(Register::LineControl, LineControl::Word8 as u8);
-        // FIFOs on, interrupt per received byte. Not `ClearReceive`: anything already received
-        // is real (early) typeahead.
+                                             // Interrupt per received byte. The FIFOs stay on, and keep their contents: what is being
+                                             // sent, and anything already received, which is real (early) typeahead.
         write(Register::FifoControl, FifoControl::Enable as u8);
         // OUT2 connects the UART's interrupt line to the PIC.
         write(
