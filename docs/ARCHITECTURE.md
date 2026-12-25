@@ -196,7 +196,7 @@ make them safe:
   finished leaving. (On top of that, `vmm::map_user` maps only allocator
   frames, so user space never sees kernel memory.) The local APIC's
   registers only at their fixed offsets, in the page the boot page tables
-  map. Firmware tables (ACPI) only where no allocator frame or kernel data
+  map, or as their MSRs. Firmware tables (ACPI) only where no allocator frame or kernel data
   lies, read-only; likewise the device tree and the initrd on arm64, which
   are kept out of the allocator. The CPU trampoline only in its one page of
   conventional memory, which nothing else uses. The GS base (TPIDR_EL1 on
@@ -304,8 +304,12 @@ comes late), and no more are started.
 
 Each CPU's local APIC runs a periodic timer, the scheduler's *tick* (10 ms,
 calibrated against the PIT), and carries the *reschedule IPI*, with which one
-CPU makes another look at the scheduler. Device IRQs still come from the 8259
-PICs, to the boot CPU only.
+CPU makes another look at the scheduler. The kernel uses the APIC in x2APIC mode
+if the CPU has it: its registers are then MSRs, and an IPI is one write. That
+counts in a virtual machine, where each access may be an exit to the hypervisor.
+Otherwise the registers are memory-mapped (xAPIC mode), and an IPI takes three
+accesses. The kernel logs which (`[kernel] local APIC in x2APIC mode`). Device
+IRQs still come from the 8259 PICs, to the boot CPU only.
 
 On arm64, the boot CPU starts the CPUs of the device tree's `/cpus` with PSCI
 `CPU_ON`, one at a time as on x86_64; each turns on its MMU with the boot

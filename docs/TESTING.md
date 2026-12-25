@@ -31,6 +31,9 @@ A machine has one CPU unless its test asks for more with the `@cpus(n)` decorato
 `haisuli` (QEMU's `-smp n`). `--cpus N` gives every other machine `N` CPUs, e.g. to run the
 whole suite on several CPUs: `make check TEST_ARGS="--cpus 4"` passes too.
 
+`@arch_args(x86_64=(...))` gives a test's machine more QEMU arguments on one architecture, such as
+the `-cpu` that has x2APIC mode: QEMU's default x86_64 CPU does not, a KVM host's usually does.
+
 A test that asks for `n` CPUs may keep them all busy, so it also holds `n` of the host's CPUs
 while it runs (`--cpu-budget`, by default the host's number): the runner never starts more
 emulated CPUs that spin than the host has, which would make every test slow and its timeouts

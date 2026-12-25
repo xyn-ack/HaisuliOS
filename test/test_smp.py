@@ -37,7 +37,7 @@ scheduling happen, which several CPUs need not reproduce.
 import contextlib
 import re
 
-from haisuli import PROMPT, Timeout, cpus
+from haisuli import PROMPT, Config, Timeout, arch_args, cpus
 
 # Run by `make check TEST_EXPLICIT="smp"` only (see run_tests.py).
 EXPLICIT = "smp"
@@ -187,6 +187,29 @@ def test_the_kernel_starts_two_cpus(sh):
 @cpus(4)
 def test_the_kernel_starts_four_cpus(sh):
     check_cpus_online(sh, 4)
+
+
+def check_interrupts_between_cpus(sh, mode):
+    # x86_64 CPUs reach their local APIC in one of two modes, and QEMU's `-cpu` says whether the
+    # CPU has the newer one. arm64 has only one way: there this is one more run of the same cases.
+    if Config.arch.name == "x86_64":
+        assert f"[kernel] local APIC in {mode} mode\n" in sh.boot_output, sh.boot_output
+    check_cpus_online(sh, 4)
+    # Ending threads that run on other CPUs, and waking idle CPUs for new ones, takes interrupts.
+    for case in ("parallel", "exec", "exit"):
+        smp_test(sh, case, "4")
+
+
+@cpus(4)
+@arch_args(x86_64=("-cpu", "qemu64,+x2apic"))
+def test_cpus_interrupt_each_other_with_x2apic(sh):
+    check_interrupts_between_cpus(sh, "x2APIC")
+
+
+@cpus(4)
+@arch_args(x86_64=("-cpu", "qemu64,-x2apic"))
+def test_cpus_interrupt_each_other_without_x2apic(sh):
+    check_interrupts_between_cpus(sh, "xAPIC")
 
 
 def check_nproc(sh, n):

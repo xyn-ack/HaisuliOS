@@ -5,9 +5,12 @@
 //! Each CPU's local APIC: its timer (the scheduler's tick), inter-processor interrupts, and the
 //! INIT / start-up sequence that wakes the other CPUs.
 //!
-//! The registers are memory-mapped at [`APIC_BASE`], which the boot page tables map (uncached) in
-//! the kernel half of every address space; every CPU sees its own APIC there. Access is limited
-//! to the registers in [`Reg`], at their fixed offsets, which is what makes it safe. External
+//! The registers are reached in one of two ways. In *x2APIC* mode, which the kernel uses if the CPU
+//! has it, they are model-specific registers, and an IPI is one write. That matters most in a
+//! virtual machine, where each access may be an exit to the hypervisor. In the older *xAPIC* mode
+//! they are memory-mapped at [`APIC_BASE`], which the boot page tables map (uncached) in the kernel
+//! half of every address space; every CPU sees its own APIC there, and an IPI takes three accesses.
+//! Either way, access is limited to the registers in [`Reg`], which is what makes it safe. External
 //! interrupts still come from the 8259 PICs: the boot CPU's APIC passes them through (LINT0 in
 //! `ExtINT` mode, the PC's "virtual wire"), and the other CPUs mask them, so device IRQs always
 //! reach the boot CPU.
@@ -23,13 +26,16 @@ use super::boot::APIC_BASE;
 use super::cpu;
 use super::percpu::{self, MAX_CPUS};
 use super::x86::Msr;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::arch::asm;
+use core::arch::x86_64::__cpuid;
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-/// The local APIC registers the kernel uses, by offset (SDM 11.4.1).
+/// The local APIC registers the kernel uses, by offset (SDM 11.4.1); in x2APIC mode, [`msr`]
+/// says which MSR each is.
 #[derive(Clone, Copy)]
 #[repr(u64)]
 enum Reg {
-    /// The APIC id, in bits 24..32.
+    /// The APIC id: in bits 24..32 in xAPIC mode, the whole register in x2APIC mode.
     Id = 0x20,
     /// Task priority: 0 accepts every interrupt.
     TaskPriority = 0x80,
@@ -37,9 +43,11 @@ enum Reg {
     EndOfInterrupt = 0xB0,
     /// Spurious interrupt vector, and the APIC's software enable bit.
     Spurious = 0xF0,
-    /// Interrupt command register, low half: writing it sends the IPI.
+    /// Interrupt command register, low half: writing it sends the IPI. In x2APIC mode it is the
+    /// whole 64-bit register, with the destination APIC id in bits 32..64.
     CommandLow = 0x300,
-    /// Interrupt command register, high half: the destination APIC id in bits 24..32.
+    /// Interrupt command register, high half: the destination APIC id in bits 24..32. Only in
+    /// xAPIC mode.
     CommandHigh = 0x310,
     /// The timer's local vector table entry.
     LvtTimer = 0x320,
@@ -57,6 +65,17 @@ enum Reg {
 
 /// IA32_APIC_BASE bit 11: the APIC is enabled.
 const APIC_GLOBAL_ENABLE: u64 = 1 << 11;
+/// IA32_APIC_BASE bit 10: x2APIC mode (only with [`APIC_GLOBAL_ENABLE`], and set after it).
+const APIC_X2APIC_ENABLE: u64 = 1 << 10;
+/// The CPUID leaf with the feature bits, and the one in ECX that says the CPU has x2APIC mode.
+const CPUID_FEATURES: u32 = 1;
+const CPUID_X2APIC: u32 = 1 << 21;
+/// The first MSR of the registers in x2APIC mode.
+const X2APIC_MSRS: u32 = 0x800;
+/// Where the APIC id is in [`Reg::Id`] and [`Reg::CommandHigh`] in xAPIC mode.
+const XAPIC_ID_SHIFT: u32 = 24;
+/// Where the destination is in the 64-bit [`Reg::CommandLow`] of x2APIC mode.
+const X2APIC_DESTINATION_SHIFT: u32 = 32;
 /// IA32_APIC_BASE bits 12 and up: where the registers are.
 const APIC_BASE_MASK: u64 = !0xFFF;
 /// The spurious-vector register's software enable bit.
@@ -70,7 +89,7 @@ const DELIVERY_NMI: u32 = 0b100 << 8;
 const DELIVERY_INIT: u32 = 0b101 << 8;
 const DELIVERY_STARTUP: u32 = 0b110 << 8;
 const DELIVERY_EXTINT: u32 = 0b111 << 8;
-/// [`Reg::CommandLow`]: the IPI has not been delivered yet.
+/// [`Reg::CommandLow`]: the IPI has not been delivered yet (xAPIC mode).
 const DELIVERY_PENDING: u32 = 1 << 12;
 /// [`Reg::CommandLow`]: level assert (required for INIT).
 const LEVEL_ASSERT: u32 = 1 << 14;
@@ -91,7 +110,34 @@ static TIMER_COUNT: AtomicU32 = AtomicU32::new(0);
 /// Each CPU's APIC id, by CPU index (recorded by [`init`]).
 static APIC_IDS: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(0) }; MAX_CPUS];
 
+/// Whether the APICs are in x2APIC mode: the boot CPU decides, for all ([`init`]).
+static X2APIC: AtomicBool = AtomicBool::new(false);
+
+fn x2apic() -> bool {
+    X2APIC.load(Ordering::Relaxed)
+}
+
+/// Whether this CPU's APIC has the x2APIC mode.
+fn has_x2apic() -> bool {
+    __cpuid(CPUID_FEATURES).ecx & CPUID_X2APIC != 0
+}
+
+/// The model-specific register that is `reg` in x2APIC mode (SDM 11.12.1.2).
+fn msr(reg: Reg) -> u32 {
+    X2APIC_MSRS + (reg as u32 >> 4)
+}
+
 fn read(reg: Reg) -> u32 {
+    if x2apic() {
+        let v: u32;
+        // SAFETY: In x2APIC mode, `reg` is this MSR (none of the callers reads one that is not
+        // there). Reading it has no side effects.
+        unsafe {
+            asm!("rdmsr", in("ecx") msr(reg), out("eax") v, out("edx") _,
+                 options(nomem, nostack, preserves_flags))
+        };
+        return v;
+    }
     let addr = (APIC_BASE + reg as u64) as *const u32;
     // SAFETY: The boot page tables map the APIC's registers at `APIC_BASE` (uncached, in every
     // address space), and `init` checked that the APIC is there; `reg` is one of its 32-bit
@@ -100,18 +146,34 @@ fn read(reg: Reg) -> u32 {
 }
 
 fn write(reg: Reg, v: u32) {
+    if x2apic() {
+        write_msr(reg, v as u64);
+        return;
+    }
     let addr = (APIC_BASE + reg as u64) as *mut u32;
     // SAFETY: As in `read`. The APIC cannot access memory, so no value written to it can
     // affect memory safety.
     unsafe { core::ptr::write_volatile(addr, v) }
 }
 
+/// Writes `reg` in x2APIC mode. Only [`Reg::CommandLow`] has 64 bits.
+fn write_msr(reg: Reg, v: u64) {
+    // SAFETY: As in `write`, for the MSR that is `reg` in x2APIC mode.
+    unsafe {
+        asm!("wrmsr", in("ecx") msr(reg), in("eax") v as u32, in("edx") (v >> 32) as u32,
+             options(nostack, preserves_flags))
+    };
+}
+
 /// Enables this CPU's local APIC, and records its id; the boot CPU's passes the PIC's
 /// interrupts through.
 ///
+/// The boot CPU chooses the mode, x2APIC if it can, and the others follow.
+///
 /// # Panics
 ///
-/// Panics if the APIC's registers are not at [`APIC_BASE`], where the boot page tables map them.
+/// Panics if the APIC's registers are not at [`APIC_BASE`], where the boot page tables map them, or
+/// if the boot CPU has x2APIC mode and this one does not.
 pub(crate) fn init(boot_cpu: bool) {
     let base = cpu::rdmsr(Msr::ApicBase);
     assert!(
@@ -120,7 +182,25 @@ pub(crate) fn init(boot_cpu: bool) {
         base & APIC_BASE_MASK,
         APIC_BASE
     );
+    // Two steps: from disabled, the APIC can only go to xAPIC mode.
     cpu::wrmsr(Msr::ApicBase, base | APIC_GLOBAL_ENABLE);
+    if boot_cpu {
+        X2APIC.store(has_x2apic(), Ordering::Relaxed);
+    }
+    if x2apic() {
+        assert!(
+            has_x2apic(),
+            "this CPU has no x2APIC mode, the boot CPU has"
+        );
+        cpu::wrmsr(
+            Msr::ApicBase,
+            base | APIC_GLOBAL_ENABLE | APIC_X2APIC_ENABLE,
+        );
+    }
+    if boot_cpu {
+        let mode = if x2apic() { "x2APIC" } else { "xAPIC" };
+        crate::println!("[kernel] local APIC in {} mode", mode);
+    }
     write(Reg::Spurious, SOFTWARE_ENABLE | SPURIOUS_VECTOR as u32);
     write(Reg::TaskPriority, 0);
     if boot_cpu {
@@ -136,7 +216,12 @@ pub(crate) fn init(boot_cpu: bool) {
 
 /// This CPU's APIC id.
 pub(crate) fn id() -> u32 {
-    read(Reg::Id) >> 24
+    let id = read(Reg::Id);
+    if x2apic() {
+        id
+    } else {
+        id >> XAPIC_ID_SHIFT
+    }
 }
 
 /// Acknowledges the interrupt being handled (not for spurious ones).
@@ -163,15 +248,25 @@ pub(crate) fn start_timer() {
 }
 
 /// Sends an IPI with `command` (delivery mode and vector) to the CPU with APIC id `apic_id`.
+///
+/// It does not wait for the delivery: the next IPI does, where that is needed.
 fn send(apic_id: u32, command: u32) {
+    if x2apic() {
+        // SAFETY: Fences only order memory accesses. Unlike a write to a mapped register, one to
+        // an x2APIC MSR may overtake earlier stores, which the interrupted CPU is to see (SDM
+        // 11.12.3).
+        unsafe { asm!("mfence", "lfence", options(nostack, preserves_flags)) };
+        write_msr(
+            Reg::CommandLow,
+            (apic_id as u64) << X2APIC_DESTINATION_SHIFT | command as u64,
+        );
+        return;
+    }
     while read(Reg::CommandLow) & DELIVERY_PENDING != 0 {
         core::hint::spin_loop();
     }
-    write(Reg::CommandHigh, apic_id << 24);
+    write(Reg::CommandHigh, apic_id << XAPIC_ID_SHIFT);
     write(Reg::CommandLow, command);
-    while read(Reg::CommandLow) & DELIVERY_PENDING != 0 {
-        core::hint::spin_loop();
-    }
 }
 
 /// Interrupts CPU `cpu` (an index, not an APIC id) with the reschedule IPI.

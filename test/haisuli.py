@@ -93,6 +93,8 @@ def cpus(n):
 
 # QEMU's arguments for a clock that advances 1 ns per instruction, so that time measured in the
 # machine is a number of instructions, the same in every run and on every host. One CPU only.
+# Not with an x86_64 CPU that has x2APIC mode (the default has not): QEMU 10.2 then aborts with "Bad
+# icount read" when the kernel reads the APIC's timer.
 ICOUNT = ("-accel", "tcg", "-icount", "shift=0,sleep=off")
 
 
@@ -101,6 +103,14 @@ def icount(test):
     test.cpus = 1
     test.qemu_args = ICOUNT
     return test
+
+
+def arch_args(**args):
+    """Decorator: more QEMU arguments for the test's machine, by architecture."""
+    def mark(test):
+        test.arch_args = args
+        return test
+    return mark
 
 
 class Machine:

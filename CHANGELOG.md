@@ -36,6 +36,9 @@ roadmap are in [TODO.md](TODO.md).
   kernel reads page tables 32 entries at a time to walk or destroy an address space. On x86_64, a
   `fork` with its child's exit takes about 102,000 instructions instead of 217,000, with an
   `execve` 268,000 instead of 470,000, and a page fault 14,700 instead of 28,500.
+- x86_64: the kernel uses the local APIC in x2APIC mode if the CPU has it, so that interrupting
+  another CPU is one register write; in the older mode, it takes three accesses instead of four. It
+  logs the mode at boot. In a virtual machine every access can be an exit to the hypervisor.
 - The process server logs the end of a process only if its wait status is not 0: a signal, a fault
   or an unsuccessful exit. The serial line made that line most of what a `fork` cost.
 

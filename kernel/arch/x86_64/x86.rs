@@ -119,7 +119,7 @@ flags! {
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
 pub(crate) enum Msr {
-    /// IA32_APIC_BASE: the local APIC's physical address and global enable bit.
+    /// IA32_APIC_BASE: the local APIC's physical address, global enable bit and mode.
     ApicBase = 0x1B,
     /// IA32_EFER: extended features (see [`Efer`]).
     Efer = 0xC000_0080,
