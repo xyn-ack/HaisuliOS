@@ -335,20 +335,31 @@ thread after the one it ran last (round robin). A thread runs until it blocks
 or yields; after its quantum (two ticks) the tick preempts it on its way back
 to user mode, if another thread waits. A thread that becomes runnable wakes
 an idle CPU with an IPI, except when the thread that made it runnable is about
-to give up its own CPU, which then runs it: a client's call goes straight to
-the server (a direct hand-off), and a server's reply, the program after
-`execve`, a new task or thread wake an idle CPU only if their maker is still
-running at the next tick. A CPU with nothing to run halts in its own *idle
+to give up its own CPU: a server's reply, the program after `execve`, a new
+task or thread wake an idle CPU only if their maker is still running at the
+next tick. A CPU with nothing to run halts in its own *idle
 context* (its boot stack), until a reschedule IPI, or every tenth tick, makes
 it look again. The last step on every way back to
 user mode, at the end of a system call or of an interrupt that arrived in user
 mode, is where a thread ends if its task has ended, waits while its task is
 stopped, gives way when preempted, and enters an upcall.
 
+**Hand-off.** A client that calls a server whose thread waits in `ipc_recv`
+gives it the CPU directly, whoever else is ready, and a server that waits
+again after its reply (`ipc_reply_recv`) gives it back to the client. So a
+call needs no search for a thread, and its answer does not wait for the other
+threads' turns. It is not unfair to them: the threads that hand a CPU to each
+other share one quantum, after which the round robin goes on from where it
+was. A thread blocks and gives up its CPU under one hold of the scheduler's
+lock (`task::leave`), so no other CPU finds it blocked but still running.
+
 The scheduler's state is behind one lock, which every CPU takes: so the
-frequent paths (the tick, an interrupt's return to user mode, an idle CPU
-waking up) first look at per-CPU hints (atomics) and skip the lock when
-there is nothing to do, and IPIs go out only once the lock is released (an
+frequent paths (the tick, the return to user mode, an idle CPU waking up)
+first look at per-CPU hints (atomics) and skip the lock when there is nothing
+to do. What a CPU knows about the thread it runs (its id, its task, its address
+space) is per-CPU data too, which only that CPU writes. The table keeps the
+threads in each state as a bit set, so nobody scans it for the few that
+matter, and IPIs go out only once the lock is released (an
 IPI is a device access, which can be slow). The lock is a ticket lock, handed
 out in order: a CPU that retakes it in a loop cannot starve the others.
 

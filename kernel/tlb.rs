@@ -41,6 +41,11 @@ pub(crate) fn activate(root: u64) {
     ACTIVE[percpu::index()].store(root, Ordering::SeqCst);
 }
 
+/// The address space (its root) that this CPU uses.
+pub(crate) fn active() -> u64 {
+    ACTIVE[percpu::index()].load(Ordering::Relaxed)
+}
+
 /// Makes every CPU forget the translations of address space `root` whose page tables changed
 /// before (an unmapping or a reduced protection), and waits until they have.
 pub(crate) fn shootdown(root: u64) {

@@ -51,8 +51,8 @@ traceback and the full console transcript.
 What the shell cannot reach, the test program `/bin/probe_test` does:
 `probe_test CASE` runs one case (`restart`, `eintr`, `fault`, `task-exit`,
 `two-signals`, `pause-race`, `blocked-ignored`, `files`, `devices`, `clock`,
-`ipc-copy`, `ipc-message`, `ipc-reply-recv`, `exec`, `exec-loop N`), prints `ok` or `FAIL` for each
-check, and exits with status 0 only if all passed. `test_probe.py` runs every case.
+`ipc-copy`, `ipc-message`, `ipc-reply-recv`, `fair`, `exec`, `exec-loop N`), prints `ok` or `FAIL`
+for each check, and exits with status 0 only if all passed. `test_probe.py` runs every case.
 
 `/bin/smp_test` does the same for multiple CPUs and threads (`test_smp.py`): `smp_test CASE [N]`,
 where `N` is the machine's number of CPUs, runs one case (`spin`, `threads`, `parallel N`,

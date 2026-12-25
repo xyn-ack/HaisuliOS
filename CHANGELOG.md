@@ -23,6 +23,11 @@ roadmap are in [TODO.md](TODO.md).
   time, instead of through a 256-byte buffer in the kernel. A call whose server reads 64 KiB takes
   about 34,000 instructions instead of 161,000 on x86_64, one that reads 4 KiB 10,400 instead of
   18,100.
+- A call hands the CPU straight to the server's waiting thread, and `ipc_reply_recv` hands it back;
+  threads that do so share one quantum. The kernel no longer takes the scheduler's lock to learn
+  what the CPU runs, nor on every return from a system call, and keeps the threads in each state as
+  bit sets instead of searching the table. An empty call takes about 2,500 instructions instead of
+  6,200 on x86_64, and 1.1 us instead of 1.4 under KVM.
 - The process server logs the end of a process only if its wait status is not 0: a signal, a fault
   or an unsuccessful exit. The serial line made that line most of what a `fork` cost.
 

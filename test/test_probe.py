@@ -112,6 +112,12 @@ def test_an_interrupted_ipc_reply_recv_does_not_reply_twice(sh):
     probe(sh, "ipc-reply-recv")
 
 
+@cpus(1)
+def test_threads_that_call_each_other_share_the_cpu_with_others(sh):
+    # A call hands the CPU straight to the server, and the reply hands it back.
+    probe(sh, "fair")
+
+
 def test_execve_keeps_and_resets_what_posix_says(sh):
     probe(sh, "exec")
 

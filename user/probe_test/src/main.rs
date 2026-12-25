@@ -32,6 +32,8 @@
 //!   the kernel can make a call that looks forwarded.
 //! - `ipc-reply-recv`: an `ipc_reply_recv` that a `SA_RESTART` handler interrupts waits again, but
 //!   does not reply again.
+//! - `fair`: a client and a server that hand the CPU to each other all the time, and programs
+//!   that only compute, all get their turns.
 //! - `exec`: what `execve` keeps and what it resets, and that a failed `execve` returns.
 //! - `exec-loop N`: `N` `execve`s in a row: a leak would run out of memory.
 
@@ -151,6 +153,7 @@ fn main(info: haisuli_rt::StartInfo) -> i32 {
         "ipc-copy" => ipc_copy(&mut c),
         "ipc-message" => ipc_message(&mut c),
         "ipc-reply-recv" => ipc_reply_recv(&mut c),
+        "fair" => fair(&mut c),
         "exec" => exec(&mut c),
         "exec-stage2" => exec_stage2(&mut c, info),
         "exec-loop" => {
@@ -461,14 +464,27 @@ fn message_server(client: u64) -> i32 {
 static IN_HANDLER: AtomicU32 = AtomicU32::new(0);
 static SECOND_CALL: AtomicU32 = AtomicU32::new(0);
 
-/// Lets others run until `flag` is set (or [`PATIENCE`] runs out).
+/// How long [`wait_for`] waits at most: much longer than [`SETTLE_NS`].
+const FLAG_NS: u64 = 5_000_000_000;
+
+/// Lets others run until `flag` is set (or [`FLAG_NS`] have passed).
 fn wait_for(flag: &AtomicU32) {
-    for _ in 0..PATIENCE {
-        if flag.load(Ordering::SeqCst) != 0 {
-            return;
-        }
+    let end = sys::monotonic_ns().map_or(0, |now| now + FLAG_NS);
+    while flag.load(Ordering::SeqCst) == 0 && sys::monotonic_ns().is_ok_and(|now| now < end) {
         sys::sched_yield();
     }
+}
+
+/// Long enough for other threads to do a few steps and block: several ticks of the clock.
+const SETTLE_NS: u64 = 50_000_000;
+
+/// Lets others run for `ns` nanoseconds.
+fn let_others_run(ns: u64) -> sys::Result<()> {
+    let end = sys::monotonic_ns()? + ns;
+    while sys::monotonic_ns()? < end {
+        sys::sched_yield();
+    }
+    Ok(())
 }
 
 /// `ipc-reply-recv`: the server's first thread replies to the first call and waits. A signal
@@ -486,9 +502,12 @@ fn ipc_reply_recv(c: &mut Checks) {
     };
     let r = sys::ipc_call(server, 1, &mut []);
     c.check(r == Ok(1), format_args!("the first call: {:?}", r));
-    yield_a_while(); // Until the server waits again.
-    let r = sys::kill(child as i64, SIGUSR1);
+    let settled = let_others_run(SETTLE_NS); // The server waits again.
+    let r = settled.and_then(|_| sys::kill(child as i64, SIGUSR1));
     c.check(r.is_ok(), format_args!("signal the server: {:?}", r));
+    // The first thread is in its handler: a call that came before would end its wait instead.
+    let r = let_others_run(SETTLE_NS);
+    c.check(r.is_ok(), format_args!("the handler runs: {:?}", r));
     let r = sys::ipc_call(server, 2, &mut []);
     c.check(
         r == Ok(2),
@@ -519,9 +538,7 @@ fn reply_recv_server(client: u64) -> i32 {
         if let Ok(m) = sys::ipc_recv() {
             SECOND_CALL.store(1, Ordering::SeqCst);
             // The first thread leaves its handler and waits again meanwhile.
-            for _ in 0..10 {
-                yield_a_while();
-            }
+            let _ = let_others_run(SETTLE_NS);
             let _ = sys::ipc_reply(m.sender, m.a as i64);
         }
     }
@@ -543,6 +560,78 @@ fn reply_recv_server(client: u64) -> i32 {
     } else {
         CHILD_FAILED
     }
+}
+
+/// How long the children of `fair` compete.
+const FAIR_NS: u64 = 1_000_000_000;
+/// How many times as many turns as another a child of `fair` may get.
+const FAIR_RATIO: i32 = 5;
+
+/// Does `work` until `end`; returns in how many ticks of the clock it got to run (at most 250, to
+/// fit an exit status).
+fn ticks_seen(end: u64, mut work: impl FnMut()) -> i32 {
+    let (mut last, mut seen) = (0, 0);
+    loop {
+        let now = sys::monotonic_ns().unwrap_or(u64::MAX);
+        if now >= end {
+            return seen.min(250);
+        }
+        if now != last {
+            last = now;
+            seen += 1;
+        }
+        work();
+    }
+}
+
+/// `fair`: a client that calls its server without a pause, and two children that never block. The
+/// client and the server must not keep the CPU by handing it to each other.
+fn fair(c: &mut Checks) {
+    let Ok(now) = sys::monotonic_ns() else {
+        return c.check(false, format_args!("the clock works"));
+    };
+    let end = now + FAIR_NS;
+    let me = sys::task_self();
+    let Some(server) = fork_child(c, || {
+        let mut reply = None;
+        if sys::ipc_send(me, 0, 0).is_ok() {
+            while let Ok(m) = sys::ipc_next(reply.take()) {
+                reply = Some((m.sender, 0));
+            }
+        }
+        CHILD_FAILED
+    }) else {
+        return;
+    };
+    let task = match sys::ipc_recv() {
+        Ok(m) => m.sender,
+        Err(e) => return c.check(false, format_args!("the server is ready: errno {}", e.0)),
+    };
+    let compute = || ticks_seen(end, || ());
+    let children = [
+        fork_child(c, compute),
+        fork_child(c, || {
+            ticks_seen(end, || {
+                let _ = sys::ipc_call(task, 0, &mut []);
+            })
+        }),
+        fork_child(c, compute),
+    ];
+    let mut turns = [0; 3];
+    for (turn, child) in turns.iter_mut().zip(children) {
+        if let Some((_, status)) = child.and_then(|pid| sys::waitpid(pid as i64, 0).ok()) {
+            *turn = (status.0 >> 8) & 0xFF;
+        }
+    }
+    let _ = sys::kill(server as i64, SIGTERM);
+    let _ = sys::waitpid(server as i64, 0);
+    let (min, max) = turns
+        .iter()
+        .fold((i32::MAX, 0), |(lo, hi), &t| (lo.min(t), hi.max(t)));
+    c.check(
+        min > 0 && min * FAIR_RATIO >= max,
+        format_args!("turns of a spinner, the client, a spinner: {:?}", turns),
+    );
 }
 
 /// `fault`: a page fault in a child.

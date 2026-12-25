@@ -61,7 +61,13 @@
 //! server gets with the message.
 //!
 //! All scheduler state lives in one `Table` behind a [`Lock`]. Functions take it for short,
-//! explicit scopes and always release it before switching context or idling.
+//! explicit scopes and always release it before switching context or idling. What a CPU knows
+//! about the thread it runs ([`CURRENT`], [`current_tid`], [`current_space`]) needs no lock.
+//!
+//! A thread that blocks in a call hands its CPU straight to the server's waiting thread, and a
+//! server that waits again after a reply hands it back ([`leave`]). Nobody else waits longer for
+//! that: the threads that pass a CPU on to each other share one quantum, and the round robin
+//! goes on from where it was.
 
 use crate::arch::percpu::{self, MAX_CPUS};
 use crate::arch::upcall::{Frame, SavedContext};
@@ -74,7 +80,7 @@ use crate::upcall::{is_user_address, Upcall};
 use crate::vmm::AddressSpace;
 use crate::{elf, fs, irq, tlb, vmm};
 use core::hint::spin_loop;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use haisuli_abi::clone::THREAD_FLAGS;
 use haisuli_abi::errno::*;
 use haisuli_abi::exec;
@@ -105,17 +111,32 @@ const IDLE_CHECK_TICKS: u32 = 10;
 /// that a task that `execve`s does not wait for room.
 const RELEASED_MAX: usize = 2 * MAX_THREADS;
 
+// What each CPU runs, for the CPU itself to read without the scheduler's lock: only the CPU
+// writes it (in `run`, `pick`), and none of it changes while the thread is on the CPU.
+
+/// The thread slot the CPU runs, or [`IDLE`].
+static CURRENT: [AtomicUsize; MAX_CPUS] = [const { AtomicUsize::new(IDLE) }; MAX_CPUS];
+/// The slot of that thread's task.
+static CURRENT_TASK: [AtomicUsize; MAX_CPUS] = [const { AtomicUsize::new(IDLE) }; MAX_CPUS];
+
+/// The task id of the memory manager, once it has started (0 before): it is never another one.
+static MEMORY_MANAGER: AtomicU64 = AtomicU64::new(0);
+
+/// The result of each thread's last call: set by `ipc_reply` (or to -EPIPE if the server dies,
+/// -EINTR if an upcall interrupts the call) under the scheduler's lock, before the thread
+/// becomes ready, and read by the thread when it runs again.
+static CALL_RESULT: [AtomicI64; MAX_THREADS] = [const { AtomicI64::new(0) }; MAX_THREADS];
+
 // Per-CPU hints that let the frequent paths (the tick, the return from an interrupt, an idle
 // CPU waking up) skip the scheduler's lock when they have nothing to do: the lock is shared by
 // every CPU, and the fewer CPUs wait for it, the better it works. They are only hints: whoever
 // acts on one takes the lock and looks at the real state.
 
-/// Whether the CPU runs a thread (set by [`pick`]).
-static BUSY: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
-/// Ticks since the CPU switched threads (or last looked, while idle).
+/// Ticks since the CPU picked a thread (or last looked, while idle).
 static TICKS: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(0) }; MAX_CPUS];
 /// Something may concern the thread the CPU runs (it must end, stop or enter an upcall, or
-/// give way): look on the way back to user mode.
+/// give way): look on the way back to user mode. Set for whatever happens while the thread is on
+/// the CPU ([`Table::kick`], [`tick`]), and when it gets there with an upcall ([`run`]).
 static ATTENTION: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
 /// An idle CPU was told that there may be work.
 static KICKED: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
@@ -131,6 +152,7 @@ static DYING: AtomicUsize = AtomicUsize::new(0);
 
 /// What a thread is doing.
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
 enum State {
     /// The slot is free.
     Unused,
@@ -147,6 +169,8 @@ enum State {
     /// [`context::on_cpu`] says it is not.
     Exited,
 }
+/// How many states there are.
+const STATES: usize = State::Exited as usize + 1;
 
 #[derive(Clone, Copy)]
 struct Msg {
@@ -189,9 +213,6 @@ struct Call {
     seq: u64,
     /// Whether the server has picked the call up with `ipc_recv` yet.
     received: bool,
-    /// Set by `ipc_reply` (or to -EPIPE if the server dies, -EINTR if an
-    /// upcall interrupts the call).
-    result: i64,
     /// Whether an upcall may interrupt the call (a terminal `read`).
     interruptible: bool,
     /// Whether the kernel made the call on the thread's behalf ([`forward`]).
@@ -206,6 +227,7 @@ struct Call {
 /// A thread: an execution context in a task.
 #[derive(Clone, Copy)]
 struct Thread {
+    /// Changed only with [`Table::set_state`] and [`Table::set_thread`].
     state: State,
     /// The slot of its task.
     task: usize,
@@ -237,7 +259,6 @@ impl Thread {
             access: Access::ReadWrite,
             seq: 0,
             received: false,
-            result: 0,
             interruptible: false,
             forwarded: false,
             space: AddressSpace::NONE,
@@ -259,13 +280,6 @@ impl Thread {
             State::BlockedRecv | State::BlockedService => true,
             State::BlockedCall => self.call.interruptible,
             _ => false,
-        }
-    }
-
-    /// Wakes the thread if it is blocked in state `blocked`.
-    fn wake_from(&mut self, blocked: State) {
-        if self.state == blocked {
-            self.state = State::Ready;
         }
     }
 }
@@ -368,10 +382,9 @@ struct Cpu {
     online: bool,
     /// The thread slot it runs, or [`IDLE`].
     current: usize,
-    /// The thread slot it ran last: the round robin goes on after it.
+    /// The thread slot it picked last: the round robin goes on after it. (Not one that got the
+    /// CPU from another thread, see [`leave`]: it had no turn of its own.)
     last: usize,
-    /// Whether it idles with nothing to do (and may be halted): it needs an IPI to notice work.
-    idle: bool,
     /// The current thread has had its quantum and another one waits: switch on the way back to
     /// user mode.
     resched: bool,
@@ -383,16 +396,21 @@ impl Cpu {
         current: IDLE,
         // So that the first scan starts at slot 0: boot tasks start in order.
         last: MAX_THREADS - 1,
-        idle: false,
         resched: false,
     };
 }
 
 struct Table {
     threads: [Thread; MAX_THREADS],
+    /// The threads in each [`State`], as sets (see [`slots`]): so that nobody has to look at
+    /// every slot to find the few that matter.
+    in_state: [u64; STATES],
     /// Tasks, in the slot of their leader thread.
     tasks: [Task; MAX_THREADS],
     cpus: [Cpu; MAX_CPUS],
+    /// The CPUs (one bit each) that idle with nothing to do (and may be halted): they need an
+    /// IPI to notice work.
+    idle_cpus: u32,
     call_seq: u64,
     /// Well-known services: task registered for each service id (0 = none).
     services: [u64; svc::MAX as usize],
@@ -414,6 +432,29 @@ struct Table {
 }
 
 impl Table {
+    /// Changes the state of thread `slot`.
+    fn set_state(&mut self, slot: usize, state: State) {
+        self.in_state[self.threads[slot].state as usize] &= !(1 << slot);
+        self.in_state[state as usize] |= 1 << slot;
+        self.threads[slot].state = state;
+    }
+
+    /// Puts `thread` into `slot`.
+    fn set_thread(&mut self, slot: usize, thread: Thread) {
+        self.set_state(slot, thread.state);
+        self.threads[slot] = thread;
+    }
+
+    /// The threads in state `state`.
+    fn threads_in(&self, state: State) -> impl Iterator<Item = usize> {
+        slots(self.in_state[state as usize])
+    }
+
+    /// The threads that may run now on a CPU that looks for work.
+    fn waiting(&self) -> impl Iterator<Item = usize> + '_ {
+        self.threads_in(State::Ready).filter(|&i| self.runnable(i))
+    }
+
     /// The thread slot running on this CPU.
     ///
     /// # Panics
@@ -488,10 +529,13 @@ impl Table {
 
     /// Reserves `slot` for a task being created.
     fn reserve(&mut self, slot: usize) {
-        self.threads[slot] = Thread {
-            state: State::New,
-            ..Thread::EMPTY
-        };
+        self.set_thread(
+            slot,
+            Thread {
+                state: State::New,
+                ..Thread::EMPTY
+            },
+        );
         self.tasks[slot].life = Life::New;
         self.next_slot = slot + 1;
     }
@@ -508,21 +552,20 @@ impl Table {
 
     /// Wakes a thread of the task in `slot` that waits in `ipc_recv`, and an idle CPU for it.
     fn wake_receiver(&mut self, slot: usize) {
-        if self.wake_receiver_here(slot) {
+        if self.wake_receiver_here(slot).is_some() {
             self.kick_idle();
         }
     }
 
     /// Wakes a thread of the task in `slot` that waits in `ipc_recv`, but no other CPU: the
-    /// caller is about to block, and then its CPU takes it (a direct hand-off, as from a
-    /// client to its server). Returns whether it woke one.
-    fn wake_receiver_here(&mut self, slot: usize) -> bool {
-        let receiver = (0..MAX_THREADS)
-            .find(|&i| self.threads[i].task == slot && self.threads[i].state == State::BlockedRecv);
-        if let Some(i) = receiver {
-            self.threads[i].state = State::Ready;
-        }
-        receiver.is_some()
+    /// caller is about to block, and hands its CPU over ([`leave`]). Returns the thread, if
+    /// there is one.
+    fn wake_receiver_here(&mut self, slot: usize) -> Option<usize> {
+        let receiver = self
+            .threads_in(State::BlockedRecv)
+            .find(|&i| self.threads[i].task == slot)?;
+        self.set_state(receiver, State::Ready);
+        Some(receiver)
     }
 
     /// Makes thread `slot` ready (it got what it waited for).
@@ -530,25 +573,17 @@ impl Table {
     /// A thread of a stopped task stays stopped: it only runs once the task is continued, so
     /// that a reply or a message cannot un-stop it.
     fn make_ready(&mut self, slot: usize) {
-        self.threads[slot].state = State::Ready;
+        self.set_state(slot, State::Ready);
         self.kick_idle();
     }
 
-    /// Makes thread `slot` ready, but wakes an idle CPU for it only if the running thread does
-    /// not give up this CPU soon.
+    /// Wakes idle CPUs for the runnable threads at the next tick (see [`tick`]), unless this CPU
+    /// schedules before.
     ///
     /// For what a thread makes runnable just before it usually blocks: a server's reply (before
     /// it waits for the next request), the program after `execve`, a new task or thread. Then
     /// this CPU runs it next, and no other CPU is woken up just to find it gone, which costs
-    /// both of them (they contend for the scheduler's lock). If the running thread goes on
-    /// instead, the next tick wakes an idle CPU (see [`tick`]).
-    fn make_ready_later(&mut self, slot: usize) {
-        self.threads[slot].state = State::Ready;
-        self.kick_later();
-    }
-
-    /// Wakes idle CPUs for the runnable threads at the next tick, unless this CPU schedules
-    /// before.
+    /// both of them (they contend for the scheduler's lock).
     fn kick_later(&mut self) {
         if self.cpus[percpu::index()].current == IDLE {
             self.kick_idle(); // An interrupt handler on an idle CPU: nothing runs here.
@@ -638,19 +673,18 @@ impl Table {
     /// Wakes idle CPUs, one for each runnable thread that no CPU runs. This CPU counts too, if
     /// it idles (an interrupt made a thread runnable): it looks once the interrupt is handled.
     fn kick_idle(&mut self) {
-        let mut waiting = (0..MAX_THREADS).filter(|&i| self.runnable(i)).count();
+        if self.idle_cpus == 0 {
+            return;
+        }
         let me = percpu::index();
-        let cpus = core::iter::once(me).chain((0..MAX_CPUS).filter(|&c| c != me));
-        for cpu in cpus {
-            if waiting == 0 {
-                break;
-            }
-            let c = &self.cpus[cpu];
-            if c.online && c.idle && c.current == IDLE {
-                self.cpus[cpu].idle = false;
-                self.kick(cpu);
-                waiting -= 1;
-            }
+        for _ in 0..self.waiting().count() {
+            let cpu = match self.idle_cpus {
+                0 => break,
+                idle if idle & (1 << me) != 0 => me,
+                idle => idle.trailing_zeros() as usize,
+            };
+            self.idle_cpus &= !(1 << cpu);
+            self.kick(cpu);
         }
     }
 
@@ -666,12 +700,15 @@ impl Table {
         }
     }
 
-    /// Completes the received call from thread `client`, which gets `status`.
-    fn complete_call(&mut self, client: u64, status: u64) -> Result<(), i64> {
+    /// Completes the received call from thread `client`, which gets `status`; returns its slot.
+    ///
+    /// The client is ready, but no CPU is told: the caller hands it this one ([`leave`]) or
+    /// calls [`kick_later`](Self::kick_later).
+    fn complete_call(&mut self, client: u64, status: u64) -> Result<usize, i64> {
         let slot = self.received_call(client)?;
-        self.threads[slot].call.result = status as i64;
-        self.make_ready_later(slot);
-        Ok(())
+        CALL_RESULT[slot].store(status as i64, Ordering::Relaxed);
+        self.set_state(slot, State::Ready);
+        Ok(slot)
     }
 
     /// The online CPUs, one bit each.
@@ -683,15 +720,25 @@ impl Table {
 }
 
 /// The thread slots in a set of them (one bit each).
-fn slots(set: u64) -> impl Iterator<Item = usize> {
-    (0..MAX_THREADS).filter(move |&i| set & (1 << i) != 0)
+fn slots(mut set: u64) -> impl Iterator<Item = usize> {
+    core::iter::from_fn(move || {
+        let slot = (set != 0).then_some(set.trailing_zeros() as usize)?;
+        set &= set - 1; // Without its lowest bit.
+        Some(slot)
+    })
 }
 const _: () = assert!(MAX_THREADS <= 64, "thread sets are u64 bit masks");
 
 static TABLE: Lock<Table> = Lock::new(Table {
     threads: [Thread::EMPTY; MAX_THREADS],
+    in_state: {
+        let mut sets = [0; STATES];
+        sets[State::Unused as usize] = u64::MAX >> (u64::BITS as usize - MAX_THREADS);
+        sets
+    },
     tasks: [Task::EMPTY; MAX_THREADS],
     cpus: [Cpu::OFFLINE; MAX_CPUS],
+    idle_cpus: 0,
     call_seq: 0,
     services: [0; svc::MAX as usize],
     ended: 0,
@@ -736,12 +783,28 @@ fn table() -> TableGuard {
     TableGuard(Some(TABLE.lock()))
 }
 
+/// The slot of the thread that this CPU runs.
+///
+/// # Panics
+///
+/// Panics on a CPU that idles: only threads make system calls.
+fn current_thread() -> usize {
+    let slot = CURRENT[percpu::index()].load(Ordering::Relaxed);
+    assert!(slot != IDLE, "no thread runs on this CPU");
+    slot
+}
+
 /// The running task's id.
 pub(crate) fn current_tid() -> u64 {
-    table().cur().id
+    current_thread(); // There is one.
+    CURRENT_TASK[percpu::index()].load(Ordering::Relaxed) as u64 + 1
 }
+
+/// The address space that the running thread uses: its task's.
+///
+/// (If the task runs another program meanwhile, still the old one: the thread has yet to end.)
 pub(crate) fn current_space() -> AddressSpace {
-    table().cur().space
+    vmm::current()
 }
 pub(crate) fn current_privileged() -> bool {
     table().cur().privileged
@@ -789,6 +852,7 @@ pub(crate) fn start_memory_server() {
                 m.data.len().div_ceil(1024),
             );
             table().services[svc::MM as usize] = tid;
+            MEMORY_MANAGER.store(tid, Ordering::Relaxed); // No CPU runs a thread yet.
         }
         Err((_, why)) => panic!(
             "cannot start the memory server, boot module \"{}\": {}",
@@ -870,11 +934,14 @@ fn install(
         fds,
         ..Task::EMPTY
     };
-    t.threads[slot] = Thread {
-        state: State::Ready,
-        task: slot,
-        ..Thread::EMPTY
-    };
+    t.set_thread(
+        slot,
+        Thread {
+            state: State::Ready,
+            task: slot,
+            ..Thread::EMPTY
+        },
+    );
     t.kick_later();
     id
 }
@@ -888,31 +955,48 @@ struct Next {
     io: IoPorts,
 }
 
-/// Picks the next runnable thread for this CPU after the one it ran last, and makes it the
-/// CPU's current thread; or idles.
-fn pick(t: &mut Table) -> Next {
+/// Picks the next runnable thread for this CPU after the one it picked last, and makes it the
+/// CPU's current thread; or idles. Thread `leaving`, which gives up the CPU, only gets it back if
+/// there is no other.
+fn pick(t: &mut Table, leaving: Option<usize>) -> Next {
     let cpu = percpu::index();
-    let start = t.cpus[cpu].last;
-    let next = (1..=MAX_THREADS)
-        .map(|off| (start + off) % MAX_THREADS)
+    let ready = t.in_state[State::Ready as usize];
+    let after = u64::MAX
+        .checked_shl(t.cpus[cpu].last as u32 + 1)
+        .unwrap_or(0);
+    let next = slots(ready & after)
+        .chain(slots(ready & !after))
+        .filter(|&i| Some(i) != leaving)
+        .chain(leaving)
         .find(|&i| t.runnable(i));
     let c = &mut t.cpus[cpu];
     c.resched = false;
     TICKS[cpu].store(0, Ordering::Relaxed);
-    BUSY[cpu].store(next.is_some(), Ordering::Relaxed);
     let Some(slot) = next else {
         c.current = IDLE;
+        CURRENT[cpu].store(IDLE, Ordering::Relaxed);
         return Next {
             slot: IDLE,
             space: AddressSpace::kernel(),
             io: IoPorts::NONE,
         };
     };
-    c.current = slot;
     c.last = slot;
-    c.idle = false;
-    t.threads[slot].cpu = cpu;
-    let task = &t.tasks[t.threads[slot].task];
+    t.idle_cpus &= !(1 << cpu);
+    run(t, slot)
+}
+
+/// Makes the runnable thread `slot` this CPU's current thread.
+fn run(t: &mut Table, slot: usize) -> Next {
+    let cpu = percpu::index();
+    t.cpus[cpu].current = slot;
+    let th = &mut t.threads[slot];
+    th.cpu = cpu;
+    CURRENT[cpu].store(slot, Ordering::Relaxed);
+    CURRENT_TASK[cpu].store(th.task, Ordering::Relaxed);
+    // It is runnable, so it need not end or stop; what comes from now on kicks this CPU.
+    ATTENTION[cpu].store(th.upcall.is_some(), Ordering::Relaxed);
+    let task = &t.tasks[th.task];
     Next {
         slot,
         space: task.space,
@@ -941,30 +1025,39 @@ fn switch(next: Next) {
 /// The running thread leaves its CPU: it runs again once it is runnable and a CPU picks it
 /// (possibly another one), and then this returns. A thread whose task ended never returns.
 pub(crate) fn schedule() {
-    let next = {
-        let mut t = table();
-        let me = t.me();
-        if t.threads[me].killed {
-            drop(t);
-            exit_current();
-        }
-        t.threads[me].cpu = NO_CPU;
-        let next = pick(&mut t);
-        let cpu = percpu::index();
-        if next.slot == me {
-            if KICK_LATER[cpu].swap(false, Ordering::Relaxed) {
-                t.kick_idle();
-            }
-            return;
-        }
-        // What this CPU does not run (maybe the thread itself, if it is still runnable, and
-        // what it made runnable), other CPUs may.
-        KICK_LATER[cpu].store(false, Ordering::Relaxed);
-        t.kick_idle();
-        next
+    leave(table(), None);
+}
+
+/// [`schedule`], under the lock `t` in which the running thread has just changed its state (to
+/// blocked, say), so that nobody ever sees it blocked but still on its CPU.
+///
+/// The CPU goes to thread `to`, which the running thread has just made ready and which will
+/// usually answer it (or has just been answered), if it can run now. It then has what is left of
+/// the quantum, and the round robin does not move. Otherwise the CPU picks a thread.
+fn leave(mut t: TableGuard, to: Option<usize>) {
+    let me = t.me();
+    if t.threads[me].killed {
+        drop(t);
+        exit_current();
+    }
+    t.threads[me].cpu = NO_CPU;
+    let cpu = percpu::index();
+    let to = to.filter(|&slot| !t.cpus[cpu].resched && t.runnable(slot));
+    let made_ready = KICK_LATER[cpu].swap(false, Ordering::Relaxed);
+    let next = match to {
+        Some(slot) => run(&mut t, slot),
+        None => pick(&mut t, Some(me)),
     };
-    switch(next);
-    reap();
+    // What this CPU does not run (what the thread made runnable; if it did not hand the CPU
+    // over, also the thread itself, or the one it meant to), other CPUs may.
+    if made_ready || (to.is_none() && next.slot != me) {
+        t.kick_idle();
+    }
+    drop(t);
+    if next.slot != me {
+        switch(next);
+        reap();
+    }
 }
 
 /// Where CPUs go when they have nothing else to do, forever: every CPU calls this once, on the
@@ -981,9 +1074,9 @@ pub(crate) fn idle() -> ! {
         reap();
         let next = {
             let mut t = table();
-            let next = pick(&mut t);
+            let next = pick(&mut t, None);
             if next.slot == IDLE {
-                t.cpus[cpu].idle = true;
+                t.idle_cpus |= 1 << cpu;
                 if t.started {
                     check_deadlock(&t);
                 }
@@ -1039,7 +1132,7 @@ fn irq_can_wake(t: &Table) -> bool {
 /// no interrupt can change that.
 fn check_deadlock(t: &Table) {
     let busy = t.cpus.iter().any(|c| c.online && c.current != IDLE);
-    if busy || (0..MAX_THREADS).any(|i| t.runnable(i)) || irq_can_wake(t) {
+    if busy || t.waiting().next().is_some() || irq_can_wake(t) {
         return;
     }
     if t.tasks.iter().any(Task::alive) {
@@ -1062,11 +1155,11 @@ pub(crate) fn tick() {
         table().kick_idle();
     }
     // Idle, or within the quantum: nothing to decide. After it, look once per quantum.
-    if !BUSY[cpu].load(Ordering::Relaxed) || !ticks.is_multiple_of(QUANTUM_TICKS) {
+    if CURRENT[cpu].load(Ordering::Relaxed) == IDLE || !ticks.is_multiple_of(QUANTUM_TICKS) {
         return;
     }
     let mut t = table();
-    if t.cpus[cpu].current != IDLE && (0..MAX_THREADS).any(|i| t.runnable(i)) {
+    if t.waiting().next().is_some() {
         t.cpus[cpu].resched = true;
         ATTENTION[cpu].store(true, Ordering::Release);
     }
@@ -1111,7 +1204,7 @@ fn end_task(t: &mut Table, slot: usize, why: Option<Why>) {
             continue;
         }
         if th.cpu == NO_CPU {
-            t.threads[i].state = State::Exited;
+            t.set_state(i, State::Exited);
             t.threads[i].upcall = None;
             t.tasks[slot].threads -= 1;
         } else {
@@ -1140,8 +1233,8 @@ fn exit_current() -> ! {
         let mut t = table();
         let me = t.me();
         let slot = t.threads[me].task;
+        t.set_state(me, State::Exited);
         let th = &mut t.threads[me];
-        th.state = State::Exited;
         th.cpu = NO_CPU;
         th.killed = false;
         th.upcall = None;
@@ -1149,7 +1242,7 @@ fn exit_current() -> ! {
         if t.tasks[slot].threads == 0 {
             end_task(&mut t, slot, Some(Why::Exit));
         }
-        let next = pick(&mut t);
+        let next = pick(&mut t, None);
         KICK_LATER[percpu::index()].store(false, Ordering::Relaxed);
         t.kick_idle();
         next
@@ -1177,9 +1270,9 @@ pub(crate) fn reap() {
             let Some(slot) = (0..MAX_THREADS).find(|&slot| reapable(&t, slot)) else {
                 return;
             };
-            for th in t.threads.iter_mut() {
-                if th.task == slot && th.state == State::Exited {
-                    *th = Thread::EMPTY;
+            for i in t.threads_in(State::Exited) {
+                if t.threads[i].task == slot {
+                    t.set_thread(i, Thread::EMPTY);
                 }
             }
             let p = &mut t.tasks[slot];
@@ -1241,10 +1334,9 @@ pub(crate) fn thread_exit() -> ! {
 ///
 /// Its IRQ lines are released separately.
 fn release_server_state(t: &mut Table, tid: u64) {
-    for i in 0..MAX_THREADS {
-        let th = &t.threads[i];
-        if th.state == State::BlockedCall && th.call.server == tid {
-            t.threads[i].call.result = -EPIPE;
+    for i in t.threads_in(State::BlockedCall) {
+        if t.threads[i].call.server == tid {
+            CALL_RESULT[i].store(-EPIPE, Ordering::Relaxed);
             t.make_ready(i);
         }
     }
@@ -1278,11 +1370,14 @@ pub(crate) fn clone(f: &UserContext, flags: u64, stack: u64) -> i64 {
     frame.set_sp(stack);
     context::init(slot, &frame);
     t.next_slot = slot + 1;
-    t.threads[slot] = Thread {
-        state: State::Ready,
-        task,
-        ..Thread::EMPTY
-    };
+    t.set_thread(
+        slot,
+        Thread {
+            state: State::Ready,
+            task,
+            ..Thread::EMPTY
+        },
+    );
     t.tasks[task].threads += 1;
     t.kick_later();
     slot as i64 + 1
@@ -1290,7 +1385,7 @@ pub(crate) fn clone(f: &UserContext, flags: u64, stack: u64) -> i64 {
 
 /// The calling thread's id (the `gettid` system call).
 pub(crate) fn gettid() -> i64 {
-    table().me() as i64 + 1
+    current_thread() as i64 + 1
 }
 
 /// Stores the caller's CPU in `*cpu` and 0 in `*node` (the `getcpu` system call); null
@@ -1595,7 +1690,7 @@ pub(crate) fn task_upcall(tid: u64, request: u64) -> i64 {
         return -EBUSY;
     }
     t.threads[th].upcall = Some(up);
-    if interrupt_sleep(&mut t.threads[th]) {
+    if interrupt_sleep(&mut t, th) {
         t.kick_idle();
     }
     let cpu = t.threads[th].cpu;
@@ -1746,7 +1841,7 @@ pub(crate) fn task_exec(client: u64, image: u64, flags: u64) -> i64 {
             th.upcall = None;
             let cpu = th.cpu;
             if cpu == NO_CPU {
-                th.state = State::Exited;
+                t.set_state(i, State::Exited);
                 t.tasks[slot].threads -= 1;
             } else {
                 th.killed = true;
@@ -1756,11 +1851,14 @@ pub(crate) fn task_exec(client: u64, image: u64, flags: u64) -> i64 {
             }
         }
         context::init(cslot, &frame);
-        t.threads[cslot] = Thread {
-            state: State::Ready,
-            task: slot,
-            ..Thread::EMPTY
-        };
+        t.set_thread(
+            cslot,
+            Thread {
+                state: State::Ready,
+                task: slot,
+                ..Thread::EMPTY
+            },
+        );
         let p = &mut t.tasks[slot];
         let old_space = p.space;
         *p = Task {
@@ -1871,20 +1969,20 @@ fn interrupting(th: &Thread) -> bool {
     th.upcall.is_some()
 }
 
-/// Wakes `th` if it sleeps in a wait that an upcall interrupts (also while its task is
+/// Wakes thread `slot` if it sleeps in a wait that an upcall interrupts (also while its task is
 /// stopped); returns whether it did.
 ///
 /// The wait notices the upcall and fails with `-EINTR` (see [`interrupting`]);
 /// an interrupted IPC call is withdrawn, so its server can no longer touch the
 /// client's buffer.
-fn interrupt_sleep(th: &mut Thread) -> bool {
-    if !th.interruptible() {
+fn interrupt_sleep(t: &mut Table, slot: usize) -> bool {
+    if !t.threads[slot].interruptible() {
         return false;
     }
-    if th.state == State::BlockedCall {
-        th.call.result = -EINTR;
+    if t.threads[slot].state == State::BlockedCall {
+        CALL_RESULT[slot].store(-EINTR, Ordering::Relaxed);
     }
-    th.state = State::Ready;
+    t.set_state(slot, State::Ready);
     true
 }
 
@@ -1906,8 +2004,10 @@ enum Before {
 /// has had its quantum and others wait (preemption), and enters its upcall, if it has one. A
 /// thread whose stack cannot take the upcall's frame has faulted.
 pub(crate) fn return_to_user(f: &mut UserContext, nr: Option<u64>) {
-    // After an interrupt, only if something concerns this CPU's thread (see `kick`, `tick`).
-    if nr.is_none() && !ATTENTION[percpu::index()].swap(false, Ordering::Acquire) {
+    // Only if something concerns this CPU's thread. (What comes after this looks interrupts the
+    // CPU as soon as it is in user mode.)
+    let attention = &ATTENTION[percpu::index()];
+    if !attention.load(Ordering::Relaxed) || !attention.swap(false, Ordering::Acquire) {
         return;
     }
     let up = loop {
@@ -1977,7 +2077,7 @@ pub(crate) fn rt_sigreturn(f: &mut UserContext) -> i64 {
 ///
 /// `-ENOSYS` before there is a memory manager, and `-EDEADLK` from the memory manager itself.
 pub(crate) fn forward(op: u64, args: [u64; 6]) -> i64 {
-    let mm = table().services[svc::MM as usize];
+    let mm = MEMORY_MANAGER.load(Ordering::Relaxed);
     if mm == 0 {
         return -ENOSYS;
     }
@@ -1988,9 +2088,9 @@ pub(crate) fn forward(op: u64, args: [u64; 6]) -> i64 {
 /// the user registers `f`: the thread makes the access again.
 ///
 /// It is the end of an interrupt, but one in which the thread waited, as in a system call: what
-/// happened meanwhile (an upcall, a stop) must be looked at.
+/// happened meanwhile (an upcall, a stop) must be looked at, and [`run`] and [`Table::kick`] have
+/// noted it.
 pub(crate) fn fault_return(f: &mut UserContext) {
-    ATTENTION[percpu::index()].store(true, Ordering::Release);
     return_to_user(f, None);
 }
 
@@ -2088,7 +2188,7 @@ pub(crate) fn device_granted(space: AddressSpace, id: u64) -> bool {
 /// Whether the running thread belongs to the memory manager: the only task that may make the
 /// memory calls (see [`crate::memory`]).
 pub(crate) fn current_is_memory_manager() -> bool {
-    table().is_memory_manager()
+    current_tid() == MEMORY_MANAGER.load(Ordering::Relaxed)
 }
 
 /// Whether `space` is free for the memory manager to take apart: no task runs in it (any more),
@@ -2182,19 +2282,22 @@ fn reply_and_receive(out: u64, mut reply: Option<(u64, u64)>) -> i64 {
     }
     loop {
         let mut t = table();
-        if let Some((client, status)) = reply.take() {
-            // An error means that the client is gone: there is nobody to tell.
-            let _ = t.complete_call(client, status);
-        }
-        let Some(msg) = next_message(&mut t) else {
-            let me = t.me();
-            if interrupting(&t.threads[me]) {
-                return -EINTR;
-            }
-            t.threads[me].state = State::BlockedRecv;
-            drop(t);
-            schedule();
+        // An error means that the client is gone: there is nobody to tell.
+        let client = reply
+            .take()
+            .and_then(|(client, status)| t.complete_call(client, status).ok());
+        let msg = next_message(&mut t);
+        let me = t.me();
+        if msg.is_none() && !interrupting(&t.threads[me]) {
+            t.set_state(me, State::BlockedRecv);
+            leave(t, client);
             continue;
+        }
+        if client.is_some() {
+            t.kick_later(); // This thread goes on.
+        }
+        let Some(msg) = msg else {
+            return -EINTR;
         };
         drop(t);
         let mut bytes = [0u8; size_of::<Message>()];
@@ -2243,10 +2346,11 @@ fn next_message(t: &mut Table) -> Option<Message> {
         return Some(notification(m.from, m.a, m.b));
     }
     let server = me.id;
-    let client = (0..MAX_THREADS)
+    let client = t
+        .threads_in(State::BlockedCall)
         .filter(|&i| {
-            let th = &t.threads[i];
-            th.state == State::BlockedCall && th.call.server == server && !th.call.received
+            let call = &t.threads[i].call;
+            call.server == server && !call.received
         })
         .min_by_key(|&i| t.threads[i].call.seq)?;
     let c = &mut t.threads[client];
@@ -2323,47 +2427,45 @@ fn call(
             *word = u64::from_ne_bytes(*chunk);
         }
     }
-    let me = {
-        let mut t = table();
-        let me = t.me();
-        if interruptible && interrupting(&t.threads[me]) {
-            return -EINTR;
-        }
-        let Some(server) = t.live_slot(dest) else {
-            return -ESRCH;
-        };
-        if server == t.my_task() {
-            return -EDEADLK;
-        }
-        t.call_seq += 1;
-        let seq = t.call_seq;
-        let th = &mut t.threads[me];
-        th.call = Call {
-            server: dest,
-            op,
-            buf,
-            len,
-            access,
-            seq,
-            received: false,
-            result: 0,
-            interruptible,
-            forwarded: forwarded.is_some(),
-            space,
-            data,
-        };
-        th.state = State::BlockedCall;
-        t.wake_receiver_here(server); // This CPU runs it next, unless another one is faster.
-        me
+    let mut t = table();
+    let me = t.me();
+    if interruptible && interrupting(&t.threads[me]) {
+        return -EINTR;
+    }
+    let Some(server) = t.live_slot(dest) else {
+        return -ESRCH;
     };
-    schedule(); // Until `ipc_reply` (or the server's death) makes us ready.
-    table().threads[me].call.result
+    if server == t.my_task() {
+        return -EDEADLK;
+    }
+    t.call_seq += 1;
+    t.threads[me].call = Call {
+        server: dest,
+        op,
+        buf,
+        len,
+        access,
+        seq: t.call_seq,
+        received: false,
+        interruptible,
+        forwarded: forwarded.is_some(),
+        space,
+        data,
+    };
+    t.set_state(me, State::BlockedCall);
+    let receiver = t.wake_receiver_here(server);
+    leave(t, receiver); // Until `ipc_reply` (or the server's death) makes us ready.
+    CALL_RESULT[me].load(Ordering::Relaxed)
 }
 
 /// Completes a received call from thread `client` (the `ipc_reply` system call).
 pub(crate) fn ipc_reply(client: u64, status: u64) -> i64 {
-    match table().complete_call(client, status) {
-        Ok(()) => 0,
+    let mut t = table();
+    match t.complete_call(client, status) {
+        Ok(_) => {
+            t.kick_later();
+            0
+        }
         Err(e) => e,
     }
 }
@@ -2431,8 +2533,8 @@ pub(crate) fn svc_register(id: u64) -> i64 {
         return -EBUSY;
     }
     t.services[id as usize] = me;
-    for th in t.threads.iter_mut() {
-        th.wake_from(State::BlockedService); // They retry their lookup.
+    for i in t.threads_in(State::BlockedService) {
+        t.set_state(i, State::Ready); // They retry their lookup.
     }
     t.kick_idle();
     0
@@ -2465,18 +2567,16 @@ fn wait_for_service(id: u64, interruptible: bool) -> i64 {
         return -EINVAL;
     }
     loop {
-        {
-            let mut t = table();
-            if let Some(tid) = service(&t, id) {
-                return tid as i64;
-            }
-            let me = t.me();
-            if interruptible && interrupting(&t.threads[me]) {
-                return -EINTR;
-            }
-            t.threads[me].state = State::BlockedService;
+        let mut t = table();
+        if let Some(tid) = service(&t, id) {
+            return tid as i64;
         }
-        schedule();
+        let me = t.me();
+        if interruptible && interrupting(&t.threads[me]) {
+            return -EINTR;
+        }
+        t.set_state(me, State::BlockedService);
+        leave(t, None);
     }
 }
 

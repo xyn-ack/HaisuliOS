@@ -143,6 +143,11 @@ fn is_user_page(virt: u64) -> bool {
     (USER_BASE..USER_LIMIT).contains(&virt) && virt & PAGE_OFFSET == 0
 }
 
+/// This CPU's address space: the running thread's.
+pub(crate) fn current() -> AddressSpace {
+    AddressSpace(tlb::active())
+}
+
 /// Makes `space` this CPU's address space (unless it is already).
 pub(crate) fn switch(space: AddressSpace) {
     tlb::activate(space.0);
