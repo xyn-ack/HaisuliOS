@@ -48,9 +48,10 @@ use haisuli_rt::abi::errno::{E2BIG, EACCES, EBADF, EINTR, EIO, ENODEV, ENOENT, E
 use haisuli_rt::abi::errno::{ENOTDIR, EPERM};
 use haisuli_rt::abi::fcntl::{AT_FDCWD, O_CREAT, O_DIRECTORY, O_RDONLY, O_RDWR, O_TRUNC};
 use haisuli_rt::abi::signal::{
-    bit, NSIG, SA_RESTART, SIGHUP, SIGSEGV, SIGTERM, SIGUSR1, SIGUSR2, SIG_BLOCK, SIG_SETMASK,
+    bit, NSIG, SA_RESTART, SIGHUP, SIGKILL, SIGSEGV, SIGTERM, SIGUSR1, SIGUSR2, SIG_BLOCK,
+    SIG_SETMASK,
 };
-use haisuli_rt::abi::{device, message, mm, proc_state, svc, ProcInfo, Termination};
+use haisuli_rt::abi::{device, message, mm, proc_state, svc, ProcInfo, Termination, WNOHANG};
 use haisuli_rt::println;
 use haisuli_rt::sys::{self, Errno, SigHandler, WaitStatus};
 use haisuli_rt::thread;
@@ -931,35 +932,61 @@ fn two_signals(c: &mut Checks) {
 
 /// `pause-race`: the parent signals a child that is about to pause.
 ///
-/// After `fork`, the cooperative scheduler runs the parent first: its `kill` reaches the process
-/// server's queue. Then the child runs, and its `pause` queues up behind the `kill` before the
-/// server gets to either. So the server turns the signal into an upcall while the `pause`
-/// request is still waiting to be received.
+/// On one CPU, the process server gets the parent's `kill` before the child has run. So it turns
+/// the signal into an upcall, which the child enters when it next comes out of the kernel: that is
+/// from its `pause`, which must not go to sleep then.
+///
+/// Unless a tick interrupts the child on its way to `pause`: then the handler runs first, and the
+/// `pause` rightly sleeps (the race that POSIX has `sigsuspend` for). That is rare, but it happens
+/// on a busy host, so a child that sleeps is given up for another one. Without the server's care,
+/// all of them sleep.
 fn pause_race(c: &mut Checks) {
+    /// Children that are tried.
+    const TRIES: usize = 5;
+    /// How long a child may take: much longer than it needs.
+    const PATIENCE_NS: u64 = 1_000_000_000;
+
     let set = sys::sigaction(SIGUSR1, SigHandler::Catch(on_signal), 0, 0);
     c.check(set.is_ok(), format_args!("catch SIGUSR1"));
-    let Some(child) = fork_child(c, || {
-        // The child's first request: nothing may come before it.
-        let e = sys::pause();
-        if e == Errno(EINTR) && caught(SIGUSR1) == 1 {
-            CHILD_OK
-        } else {
-            CHILD_FAILED
+    for _ in 0..TRIES {
+        let Some(child) = fork_child(c, || {
+            // The child's first request: nothing may come before it.
+            let e = sys::pause();
+            if e == Errno(EINTR) && caught(SIGUSR1) == 1 {
+                CHILD_OK
+            } else {
+                CHILD_FAILED
+            }
+        }) else {
+            return;
+        };
+        // Nothing may come before this either.
+        let sent = sys::kill(child as i64, SIGUSR1);
+        let end = sys::monotonic_ns().map_or(0, |now| now + PATIENCE_NS);
+        let r = loop {
+            match sys::waitpid(child as i64, WNOHANG) {
+                Ok((0, _)) if sys::monotonic_ns().is_ok_and(|now| now < end) => {
+                    sys::sched_yield();
+                }
+                r => break r,
+            }
+        };
+        if sent.is_ok() && matches!(r, Ok((0, _))) {
+            let _ = sys::kill(child as i64, SIGKILL);
+            let _ = sys::waitpid(child as i64, 0);
+            continue;
         }
-    }) else {
+        c.check(sent.is_ok(), format_args!("signal the child: {:?}", sent));
+        c.check(
+            r == Ok((child, exited(CHILD_OK))),
+            format_args!(
+                "the child's pause ended with EINTR once its handler ran: {:?}",
+                r
+            ),
+        );
         return;
-    };
-    // Nothing may come before this either.
-    let sent = sys::kill(child as i64, SIGUSR1);
-    c.check(sent.is_ok(), format_args!("signal the child: {:?}", sent));
-    let r = sys::waitpid(child as i64, 0);
-    c.check(
-        r == Ok((child, exited(CHILD_OK))),
-        format_args!(
-            "the child's pause ended with EINTR once its handler ran: {:?}",
-            r
-        ),
-    );
+    }
+    c.check(false, format_args!("{} children slept in pause", TRIES));
 }
 
 /// `exec`, first stage: failed `execve`s, then one that keeps the program's state.
