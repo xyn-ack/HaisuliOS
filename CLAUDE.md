@@ -34,10 +34,10 @@ cargo clippy --release --workspace --target x86_64-unknown-none
 
 ### Who does what
 
-- **Kernel** (`kernel/`): tasks and threads, one SMP scheduler, IPC, page tables, the frame ownership table, IRQ forwarding, device grants, and (until programs use the file system server) the RAM file system and file descriptors. It knows *tasks*, not POSIX processes, and does not allocate memory after boot.
+- **Kernel** (`kernel/`): tasks and threads, one SMP scheduler, IPC, page tables, the frame ownership table, IRQ forwarding, device grants, and file descriptors. It knows *tasks*, not POSIX processes, and does not allocate memory after boot.
 - **Memory server** (`user/mm`, the kernel's *memory manager*): frame allocator, address-space layout, demand paging, ELF loading, `mmap`/`munmap`/`mprotect`/`brk`, memory copies for `fork`. The kernel panics if it ends.
 - **Process server** (`user/proc`, the *task manager*, service `PROC`): pids, `fork`/`execve`/`wait4`, zombies, process groups, signals. Starts and restarts the servers listed in `/etc/servers`.
-- **File system server** (`user/vfs`, service `VFS`): files from the ramdisk, in user space. Programs do not use it yet (their files are the kernel's). Not a POSIX process; the kernel panics if it ends.
+- **File system server** (`user/vfs`, service `VFS`): every file, in RAM, unpacked from the ramdisk; paths, open files and offsets. Not a POSIX process; the kernel panics if it ends.
 - **Console server** (`user/console`): UART driver, line discipline, Ctrl-C to the foreground process group.
 - **init** (`user/init`): pid 1 and the job-control shell. When it exits, the machine powers off.
 
@@ -48,9 +48,9 @@ Boot order matters: the kernel starts `mm` (the first boot module) itself; `mm` 
 - `abi/src/lib.rs` is the single source of syscall numbers, errno values, IPC protocols and device descriptions, shared by kernel and user space. Linux-equivalent calls use each architecture's own Linux numbers (`per_arch!`); native calls are 0x1000 and up.
 - Process calls are *not* syscalls: `user/rt` turns `fork`, `exit`, `kill`, etc. into `ipc_call`s to the process server.
 - Memory calls and user page faults *are* kernel entries, which the kernel forwards to the memory server as IPC calls made on the thread's behalf (the message carries the arguments, marked `FORWARDED`).
-- Terminal `read`/`write` are forwarded to the console server.
+- `openat`, `read`, `write` and `getdents64` are forwarded to the file system server, terminal `read`/`write` to the console server. The kernel picks and counts the handles of open files (`kernel/files.rs`), and tells the server which are closed (`KMSG_FILES_CLOSED`).
 - A message carries the first 64 bytes of the call's buffer (`Message::words`, `Message::bytes`); only longer requests need `ipc_read`. A server's loop makes its reply and receives the next message with `ipc_reply_recv` (`sys::ipc_next`).
-- A server can defer a reply indefinitely (`wait4`, `pause`, console `read`), so servers never block on a client. `proc` calls `mm`; `mm` must never call another server.
+- A server can defer a reply indefinitely (`wait4`, `pause`, console `read`), so servers never block on a client. `proc` calls `mm` and uses files, and so waits for `vfs`; `vfs` must never call `proc`, and `mm` must never call another server.
 - `fork` and `execve` span three parties: `proc` asks `mm` for an address space, then uses the kernel's `task_fork` / `task_exec`.
 
 A new syscall usually touches `abi`, `kernel/syscall.rs`, `user/rt/src/sys.rs` and the table in `docs/ARCHITECTURE.md`. A new `/bin` program needs the Makefile's `BIN` list; a new crate also needs the workspace `members` and the Makefile's `USER_CRATES`.

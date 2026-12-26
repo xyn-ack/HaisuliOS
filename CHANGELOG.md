@@ -15,16 +15,19 @@ roadmap are in [TODO.md](TODO.md).
   directories and descriptors, as tests, before the file system moves out of the kernel; and
   `ipc_bench open`, `file-read N` and `file-write N`: what it costs.
 - `user/vfs`: a file system server, a boot module after the process server. It unpacks the ramdisk
-  into its own memory and serves files to calls (`abi::vfs`), as the first step of moving the file
-  system out of the kernel: programs do not use it yet, and until they do the files take 8 MiB
-  twice. The kernel panics if it ends. `module_info` and `module_read` are now for any privileged
-  task.
+  into its own memory and has every file (`abi::vfs`). The kernel panics if it ends. `module_info`
+  and `module_read` are now for any privileged task.
 - `ipc_reply_recv`: `ipc_reply` and `ipc_recv` in one system call, which every server's loop uses.
 - `vm_copy` (0x102D), for the memory server: copies the memory of a range of one address space into
   another.
 
 ### Changed
 
+- Files are no longer the kernel's: it keeps the file descriptors, and forwards `openat`, `read`,
+  `write` and `getdents64` to the file system server. Large transfers are cheaper, since they are
+  copied a page at a time (reading 64 KiB: 6.2 us instead of 27 under KVM), and small ones dearer,
+  since each is a call to a server (reading 8 bytes: 1.1 us instead of 0.3). 64 files can be open at
+  once instead of 63.
 - `ipc_recv` fills in 14 words instead of 4 (`abi::message`): also flags, the address space of the
   caller's task (for the memory server), and the first 64 bytes of the call's buffer or the
   arguments of a forwarded call. With `ipc_reply_recv`, a small request takes 2 system calls
@@ -64,6 +67,7 @@ roadmap are in [TODO.md](TODO.md).
 
 ### Removed
 
+- The kernel's RAM file system (`kernel/fs.rs`), and its 8 MiB of memory.
 - `ipc_args` (0x101D): the message has what it reported.
 - `frame_copy` (0x1028): `vm_copy` copies a range.
 

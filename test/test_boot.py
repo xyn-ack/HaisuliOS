@@ -22,7 +22,7 @@ def test_kernel_starts_init_and_console_server(sh):
     out = sh.boot_output
     assert out.startswith(f"HaisuliOS {version()} - {Config.arch.name} microkernel\n")
     # The kernel starts the memory server, which starts the other boot modules; the process
-    # server makes processes of them. The kernel unpacks the ramdisk into its file system; init
+    # server makes processes of them. The file system server unpacks the ramdisk; init
     # is not handed a copy.
     assert re.search(r"^\[kernel\] started task 1 \(mm\): \d+ KiB image$", out, re.M)
     assert re.search(r"^\[mm\] started task 2 \(init\): \d+ KiB image$", out, re.M)

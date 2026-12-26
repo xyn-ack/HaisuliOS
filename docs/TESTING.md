@@ -76,9 +76,10 @@ case checks.
 
 `/bin/fs_test` does the same for files and descriptors (`test_fs.py`): `fs_test CASE [N]` runs one
 case (`modes`, `offsets`, `buffers`, `limits`, `release`, `list`, `programs`,
-`append N`, and `server` and `handles` for the file system server). The other cases check what
-programs may rely on, whoever implements it, so that they hold while the file system moves out of
-the kernel.
+`append N`, `storage`, `paths`, `killed`, `server`). Most cases check what programs may rely on,
+whoever implements it. `killed` and `server`
+are about the file system server (`test_vfs.py`): what is left of processes that are killed in the
+middle of a call, and that it answers to the kernel alone.
 
 ## The benchmark
 
@@ -123,8 +124,8 @@ test/test_probe.py        /bin/probe_test: SA_RESTART, faults, task_exit, back-t
                           grants, the monotonic clock, what execve keeps, 1000 execs in a row
 test/test_fs.py           /bin/fs_test: open's flags, shared offsets, bad buffers, limits, files of
                           processes that end, directories in pieces, appends at the same time
-test/test_vfs.py          the file system server, called directly: the same files as the kernel's,
-                          writes, other tasks' handles, bad requests
+test/test_vfs.py          the file system server: its start, writes of every size, processes killed
+                          in the middle of a call, calls that are not the kernel's
 test/test_process.py      signals, process groups/sessions, waitpid semantics; jobs signalled
                           the moment they start
 test/test_process_server.py  explicit ("process-server"): process management lives in the
@@ -132,7 +133,7 @@ test/test_process_server.py  explicit ("process-server"): process management liv
 test/test_servers.py      the process server restarts a system server that dies (the console
                           server: killed, killed under the shell's read), and gives up one that
                           keeps dying
-test/test_shell_redirection.py  >, >>, <, 2> and 2>&1, backed by the kernel's files
+test/test_shell_redirection.py  >, >>, <, 2> and 2>&1
 test/test_smp.py          explicit ("smp"): written before SMP and threads existed. The CPUs are
                           started and counted (boot log, nproc); jobs that keep CPUs busy leave
                           the shell one; threads run at once on different CPUs and end with

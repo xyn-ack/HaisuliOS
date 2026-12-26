@@ -13,9 +13,9 @@ today in the [README](README.md).
   (the process server), and so do memory management (the memory server: the
   frame allocator, every address space's layout, demand paging, loading
   programs), the terminal (the console server) and the job control policy
-  (the shell). Next to move out: the file system and the file descriptors.
+  (the shell). The file system is out too (`user/vfs`); next are the file descriptors.
 - **User-space servers for the rest:**
-  - a VFS, and file system servers behind it;
+  - more file systems behind the file system server's `FileSystem` trait;
   - libc (a musl port) on the ABI;
   - more device drivers.
 - **Safe and small,** as so far: no external crates, stable Rust, and unsafe
@@ -30,9 +30,7 @@ today in the [README](README.md).
 3. More programs in `/bin`, moving commands out of the shell; a `PATH`.
 4. Capability-based IPC endpoints; shared memory / page grants (`MAP_SHARED`,
    which the memory server does not support yet), and file-backed `mmap`.
-5. More user-space servers: programs' files from the file system server
-   (`user/vfs`, which runs but is not used yet) instead of the kernel's RAM file
-   system; then port musl libc.
+5. Port musl libc.
 6. Move the fd table out of the kernel (libc/VFS), so that `read`/`write`
    reach servers directly rather than via the kernel.
 7. SMP that scales: per-CPU run queues instead of one lock, the I/O APIC (device
@@ -109,5 +107,5 @@ Known limitations (see the README) that are worth fixing on the way:
 - Memory: another frame allocator (a buddy allocator, for contiguous runs of frames) behind the
   memory server's `FrameAllocator`; the boot modules' memory back to the memory server once they
   are loaded; narrower shootdowns (a page, rather than all of an address space's translations);
-  the file system's fixed 8 MiB pool, when the file system moves to user space.
+  the file system server's fixed 8 MiB pool, which could grow as files do.
 - The memory server is trusted and cannot be restarted: the kernel panics if it ends.

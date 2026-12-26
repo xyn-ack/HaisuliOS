@@ -3,8 +3,7 @@
 //! Physical frames: who owns each page of RAM.
 //!
 //! The kernel has no frame allocator. At boot it takes the few frames it needs itself, one after
-//! another ([`boot_take`]): the file system's pages and the first address space, the memory
-//! server's. Then it hands every other free frame to the memory server ([`hand_over`]), whose
+//! another ([`boot_take`]), for the first address space, the memory server's. Then it hands every other free frame to the memory server ([`hand_over`]), whose
 //! own frame allocator decides everything from then on: which frame a page gets, and when it is
 //! free again. A frame comes back to the kernel only on loan, as a page table of an address
 //! space that the memory server builds; it goes back when the address space is taken apart.

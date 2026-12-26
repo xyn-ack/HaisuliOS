@@ -15,7 +15,8 @@
 //!   server to take apart.
 //! - Programs: the server loads every program ([`program`]): for the process server (`execve`, and
 //!   the system servers it starts), which reads the file and passes it along, and, at boot, from
-//!   the boot modules: init, the process server and the file system server. It copies a process's memory for `fork`.
+//!   the boot modules: init, the process server and the file system server. It copies a process's
+//!   memory for `fork`.
 //! - The memory calls: the kernel forwards `mmap`, `munmap`, `mprotect` and `brk` to the server,
 //!   and the mapping of a device's registers when a driver is granted one.
 //! - Page faults: the kernel forwards them too, and the server gives the page memory, or the
@@ -393,7 +394,7 @@ impl Server {
             index += 1;
             let mut magic = [0u8; 4];
             if sys::module_read(this, 0, &mut magic).is_err() || !program::is_elf(&magic) {
-                continue; // The ramdisk: the kernel's file system has it.
+                continue; // The ramdisk, which the file system server unpacks.
             }
             if !seen_self {
                 seen_self = true;

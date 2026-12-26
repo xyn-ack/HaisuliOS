@@ -4,8 +4,8 @@
 //!
 //! The first process (pid 1): shows the message of the day, then runs an interactive shell.
 //!
-//! The message of the day comes from `/etc/motd`, from the boot ramdisk, which the kernel unpacks
-//! into its file system. When init exits, the system shuts down.
+//! The message of the day comes from `/etc/motd`, from the boot ramdisk, which the file system
+//! server unpacks. When init exits, the system shuts down.
 //!
 //! The shell does POSIX job control: `cmd &` runs a command in a child of its own process group,
 //! `$?` is the status of the last command (128 + n if signal n killed it), and `wait`, `kill` and

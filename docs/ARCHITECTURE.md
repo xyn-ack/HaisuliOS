@@ -140,7 +140,7 @@ kernel/            the kernel
   memory.rs        the memory server's system calls (vm_map and the others), and their checks
   elf.rs           ELF64 loader for the memory server itself (it loads every other program)
   program.rs       the memory server's first address space: its image, stack and arguments
-  fs.rs            RAM file system (the unpacked ramdisk), open file descriptions
+  files.rs         open files: references to the file system server's handles
   task.rs          Tasks and threads, the scheduler of every CPU, task control, upcalls,
                    calls forwarded to the memory server, IPC, services
   upcall.rs        an upcall request (the handler to enter; the frame is the architecture's)
@@ -161,7 +161,7 @@ user/mm/           memory server: the machine's memory, every address space, pro
   src/program.rs   ELF files, argument blocks and the initial stack
 user/proc/         process server: POSIX processes and signals
   src/signals.rs   dispositions, default actions, signal sets
-user/vfs/          file system server (programs do not use it yet)
+user/vfs/          file system server: every file, in RAM
   src/path.rs      paths, normalised
   src/ramfs.rs     the RAM file system, behind the FileSystem trait
   src/ramdisk.rs   unpacks the boot ramdisk (ustar)
@@ -209,7 +209,7 @@ make them safe:
   into a driver only for a device the machine lists (`device_grant`), and those
   pages are neither copied by `task_fork` nor read by the kernel for the task.
 * `kernel/sync.rs`: `Lock`, a ticket spinlock, which guards the task table,
-  the TSSs, the file system, the serial line and the page-table changes (all
+  the TSSs, the serial line and the page-table changes (all
   other shared kernel state is atomics). Kernel code runs with interrupts
   disabled, so only another CPU can hold it while this one waits; if the
   same CPU finds it held, that is re-entrant use, which panics instead of
@@ -240,7 +240,7 @@ compiler-builtins for `memcpy` and friends instead of defining them itself.
 The boot loader loads the kernel and a list of **boot modules**: only what it
 takes to load programs from the file system. The kernel starts the first one,
 the **memory server**, as task 1, and hands it the machine's memory (see
-*Memory*): `[kernel] 29577 frames (115 MiB) for the memory server`. The memory
+*Memory*): `[kernel] 31580 frames (123 MiB) for the memory server`. The memory
 server starts the other modules that are ELF files, in order: init, the
 process server and the file system server, as tasks 2, 3 and 4. The process
 server adopts the first two as processes, with pids in the order they started,
@@ -248,8 +248,7 @@ so init is pid 1 and the process server pid 2; the memory server and the file
 system server are no processes. (The process server waits for the file system
 server to register, to know which task it is, so the system does not start
 without that module.) A module that is not an ELF file is the **ramdisk**, a
-ustar archive: the kernel unpacks it into its RAM file system, and the file
-system server into its own (see *Files* below), so `/etc/motd` is an ordinary
+ustar archive: the file system server unpacks it (see *Files* below), so `/etc/motd` is an ordinary
 file that init opens, and the programs in `/sbin` and `/bin` are ordinary files
 too.
 
@@ -395,12 +394,11 @@ mechanisms that need the hardware, and the checks that keep memory isolated what
 asks for.
 
 **Frames.** At boot the kernel records every frame of RAM in its *frame table* (`frames.rs`),
-takes the few it needs itself, one after another (the file system's pool, see *Files*, and the
-memory server's first address space, which it builds from the first boot module), and hands all
-the others to the memory server. It has no frame allocator: the memory server's is its own, a
+takes the few it needs itself, one after another (the memory server's first
+address space, which it builds from the first boot module), and hands all the others to the memory server. It has no frame allocator: the memory server's is its own, a
 `FrameAllocator` (a bitmap that hands out the lowest free frame, so far; another policy, such as
 a buddy allocator, is another implementation, without touching the kernel), and it says what it
-has: `[mm] serving memory: 29577 frames (115 MiB) free, bitmap allocator`. The frame table
+has: `[mm] serving memory: 31580 frames (123 MiB) free, bitmap allocator`. The frame table
 records what each frame is used for: the kernel's own, the memory server's (free, or mapped into
 user space, with a count), or a page table. That is the isolation: user space can only ever map
 the memory server's frames, never the kernel's nor a page table, and the memory server can only
@@ -590,7 +588,8 @@ forwards it the memory system calls and hands it the address spaces that
 nothing uses any more.
 
 `ipc_recv` delivers, in order: for the memory manager the address spaces that
-nothing uses any more (`[0, KMSG_SPACE_FREE, space, 0]`), IRQ notifications
+nothing uses any more (`[0, KMSG_SPACE_FREE, space, 0]`), for the file system server
+the files that are closed (`[0, KMSG_FILES_CLOSED, handles, 0]`), IRQ notifications
 `[0, KMSG_IRQ, line, 0]` (sender 0 is the kernel and cannot be forged), for
 the task manager the
 reports of ended tasks (`[0, KMSG_TASK_EXIT, tid, 0]` after `task_exit` or the
@@ -713,51 +712,50 @@ haisuli# echo $?
 
 ## Files
 
-The kernel keeps a small RAM file system, filled at boot from the boot
-ramdisk and writable from then on, like Linux's initramfs: up to 64 files and
-directories, of up to 128 KiB each, in page frames of its own: a pool of
-8 MiB that the kernel takes at boot, before it hands the rest of the memory to
-the memory server (until the file system moves to user space too).
-Paths are normalised (`//`, `.` and `..`), and there is no current directory,
-so a relative path starts at the root. Files can be created (in an existing
-directory), written, appended to and truncated; there is no `unlink`,
-`mkdir` or `lseek` yet.
+Files live in a user-space server, the **file system server** (`user/vfs`): a small RAM file
+system, filled at boot from the boot ramdisk and writable from then on, like Linux's initramfs: up
+to 64 files and directories, of up to 128 KiB each. Paths are normalised (`//`, `.` and `..`), and
+there is no current directory, so a relative path starts at the root. Files can be created (in an
+existing directory), written, appended to and truncated; there is no `unlink`, `mkdir` or `lseek`
+yet.
 
 File descriptors follow POSIX. They still belong to the kernel's tasks (see
-[TODO.md](../TODO.md)): each task has 16, which refer to *open file descriptions* (a
-file, an offset and an access mode) in a table of 64 shared by the whole
-system. `dup`, `dup2` and `fork` (`task_fork`) make descriptors share a
-description, and so its offset, which is what makes `cmd > f 2>&1` write the
-output and the errors one after the other. Every boot task starts with
+[TODO.md](../TODO.md)): each task has 16, which refer to *open file descriptions* (a file, an
+offset and an access mode), of which there are at most 64 in the whole system. `dup`, `dup2` and
+`fork` (`task_fork`) make descriptors share a description, and so its offset, which is what makes
+`cmd > f 2>&1` write the output and the errors one after the other. Every boot task starts with
 descriptors 0, 1 and 2 on the terminal.
+
+**Who has what.** The server has the descriptions: which file, which offset, which mode. The
+kernel knows a description only by its *handle*, a number below 64, and counts who refers to it
+(`kernel/files.rs`): descriptors, and system calls under way. It forwards `openat`, `read`,
+`write` and `getdents64` to the server as IPC calls that the thread makes (`abi::vfs`, marked
+`FORWARDED`; the server refuses any other call). Operation, handle and `O_*` flags share the call's
+first word, so the call's buffer is exactly the program's, and `ipc_read` and `ipc_write` copy
+straight between it and the pages of the file; a path or a write of up to 64 bytes comes with the
+message. The server can only read the buffer of a `write`, and only write that of a `read`.
+`close`, `dup` and `fcntl` never leave the kernel.
+
+**No file stays open by accident.** The kernel picks the handle before it asks the server to open
+a file, so there is never one that only the server knows of. A thread notes the handles that its
+system call uses (`USING` in `kernel/task.rs`), and whoever ends the thread drops them: one that is
+killed while it waits for the server never runs again. When nothing refers to a handle any more,
+the server hears of it with its next message (`KMSG_FILES_CLOSED`, many handles at once), before
+any call that could tell the difference; so closing a file wakes nobody.
+
+**The server.** Paths, open files and access modes are in `main.rs` and `path.rs`; what stores the
+files is behind the `FileSystem` trait, with one implementation so far, in RAM (`ramfs.rs`). Its
+8 MiB are touched when the server starts, so that a full machine never fails a write to a file, let
+alone ends the server. It unpacks the ramdisk itself, which it reads with `module_read`.
+
+The server is not a POSIX process, so nothing can signal it. If it ends, the files are gone, and
+the kernel panics. It depends on the memory server alone: the memory server must never use files,
+and the file system server must never call the process server, which reads programs from it.
 
 The shell's redirections are built on these: for a command that runs in the
 shell itself, the descriptors it redirects are saved (as copies from
 descriptor 10 up) and restored afterwards; a job applies its redirections in
 the child.
-
-### The file system server
-
-The file system is moving into a user-space server, `user/vfs`. It runs already, but programs do
-not use it yet: their files are the kernel's, and the server's are a second copy, unpacked from
-the same ramdisk (which it reads with `module_read`). Only `/bin/fs_test` calls it.
-
-A client calls the server with the protocol in `abi::vfs`: `OP_OPEN` returns a *handle*, an open
-file description, which `OP_READ`, `OP_WRITE`, `OP_GETDENTS` and `OP_CLOSE` name. Operation,
-handle and `O_*` flags share the call's first word, so the call's buffer is exactly the client's
-data, and `ipc_read` and `ipc_write` copy it straight from and to the pages of the file. A handle
-is good only for the task that opened it. The server does not hear of tasks that end, so their
-handles stay open (a later task with the same id could use them); that comes when the
-kernel, which keeps the descriptors, makes the calls.
-
-Paths, open files and access modes are the server's part (`main.rs`, `path.rs`); what stores the
-files is behind its `FileSystem` trait, with one implementation so far, in RAM (`ramfs.rs`), with
-the limits of the kernel's. Its 8 MiB are touched when the server starts, so that a full machine
-never fails a write to a file, let alone ends the server.
-
-The server is not a POSIX process, so nothing can signal it. If it ends, the files are gone, and
-the kernel panics. It depends on the memory server alone: the memory server and the file system
-server must never call the process server, which calls both.
 
 ```
 haisuli# echo hello > greeting

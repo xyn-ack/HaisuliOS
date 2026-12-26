@@ -12,16 +12,14 @@
 //! server ([`task::forward`]), and the calls it makes are in [`memory`].
 
 use crate::arch::{UserContext, UserRegs};
-use crate::fs::{self, Transfer};
 use crate::task::{self, Access, Why};
 use crate::{clock, device, irq, memory, serial, vmm};
-use haisuli_abi::console::{OP_READ, OP_WRITE};
-use haisuli_abi::errno::{EBADF, EFAULT, ENAMETOOLONG, ENOSYS, EPERM};
+use haisuli_abi::errno::{EBADF, EFAULT, ENAMETOOLONG, ENOSYS, ENOTDIR, EPERM};
 #[cfg(target_arch = "x86_64")]
 use haisuli_abi::fcntl::AT_FDCWD;
 use haisuli_abi::fcntl::PATH_MAX;
-use haisuli_abi::mm;
 use haisuli_abi::nr;
+use haisuli_abi::{console, mm, vfs};
 
 /// Called by the architecture's system call entry with the saved user registers; the result
 /// goes back to the thread with [`UserRegs::set_return`].
@@ -105,44 +103,37 @@ pub(crate) extern "C" fn syscall_dispatch(f: &mut UserContext) {
 
 /// Reads from a file descriptor (the `read` system call).
 ///
-/// A file is read by the kernel ([`fs`]). The terminal lives in the
-/// user-space console server, so a read from it is forwarded there as an IPC
-/// call, which lets the server only write into the buffer: the caller's other
-/// memory, and what the buffer held before, stay out of its reach.
+/// Files live in the file system server and the terminal in the console server, so a read is
+/// forwarded there as an IPC call, which lets the server only write into the buffer: the caller's
+/// other memory, and what the buffer held before, stay out of its reach.
 fn sys_read(fd: u64, buf: u64, len: u64) -> i64 {
-    let Some(ofd) = task::description(fd) else {
+    let Some(file) = task::description(fd) else {
         return -EBADF;
     };
-    // The pages present (a new mapping's may have no memory yet): the file system copies
-    // under its lock, the console server while the caller waits.
-    if !task::user_buffer(buf, len, true) {
-        return -EFAULT;
-    }
     if len == 0 {
         return 0;
     }
-    match fs::read(ofd.index(), task::current_space(), buf, len) {
-        Transfer::Done(n) => n,
-        Transfer::Console => task::console_call(OP_READ, buf, len, Access::WriteOnly),
+    if file.is_console() {
+        task::console_call(console::OP_READ, buf, len, Access::WriteOnly)
+    } else {
+        task::file_call(vfs::OP_READ, &file, buf, len, Access::WriteOnly)
     }
 }
 
 /// Writes to a file descriptor (the `write` system call; see [`sys_read`]).
 ///
-/// The console server may only read the buffer of a forwarded write.
+/// The server may only read the buffer of a forwarded write.
 fn sys_write(fd: u64, buf: u64, len: u64) -> i64 {
-    let Some(ofd) = task::description(fd) else {
+    let Some(file) = task::description(fd) else {
         return -EBADF;
     };
-    if !task::user_buffer(buf, len, false) {
-        return -EFAULT;
-    }
     if len == 0 {
         return 0;
     }
-    match fs::write(ofd.index(), task::current_space(), buf, len) {
-        Transfer::Done(n) => n,
-        Transfer::Console => task::console_call(OP_WRITE, buf, len, Access::ReadOnly),
+    if file.is_console() {
+        task::console_call(console::OP_WRITE, buf, len, Access::ReadOnly)
+    } else {
+        task::file_call(vfs::OP_WRITE, &file, buf, len, Access::ReadOnly)
     }
 }
 
@@ -151,39 +142,50 @@ fn sys_write(fd: u64, buf: u64, len: u64) -> i64 {
 /// A relative `path` starts at directory `dirfd`, or at the root for
 /// `AT_FDCWD`: there is no current directory.
 fn sys_openat(dirfd: u64, path: u64, flags: u64) -> i64 {
-    let mut buf = [0u8; 2 * PATH_MAX];
-    match user_string(path, &mut buf) {
-        Ok(len) => task::openat(dirfd, &buf[..len], flags),
+    match user_string(path, 2 * PATH_MAX) {
+        Ok((len, first)) => task::openat(dirfd, path, len as u64, first == b'/', flags),
         Err(e) => e,
     }
 }
 
-/// Reads directory entries (the `getdents64` system call).
+/// Reads directory entries (the `getdents64` system call; see [`sys_read`]).
 fn sys_getdents64(fd: u64, buf: u64, len: u64) -> i64 {
-    let Some(ofd) = task::description(fd) else {
-        return -EBADF;
-    };
-    if !task::user_buffer(buf, len, true) {
-        return -EFAULT;
+    match task::description(fd) {
+        None => -EBADF,
+        Some(file) if file.is_console() => -ENOTDIR,
+        Some(file) => task::file_call(vfs::OP_GETDENTS, &file, buf, len, Access::WriteOnly),
     }
-    fs::getdents(ofd.index(), task::current_space(), buf, len)
 }
 
-/// Copies the NUL-terminated string at user address `ptr` into `buf` and
-/// returns its length (without the NUL).
+/// The length of the NUL-terminated string at user address `ptr` (without the NUL), and its first
+/// byte (the NUL if it is empty).
 ///
-/// A string that does not end within `buf` is `-ENAMETOOLONG`. Bytes are
-/// copied one at a time, so a string may end right before an unmapped page.
-fn user_string(ptr: u64, buf: &mut [u8]) -> Result<usize, i64> {
-    for (i, out) in buf.iter_mut().enumerate() {
-        let mut byte = [0u8];
-        if !task::copy_in(ptr.wrapping_add(i as u64), &mut byte) {
+/// A string that is longer than `max` is `-ENAMETOOLONG`. It is read in aligned pieces, so it may
+/// end right before an unmapped page.
+fn user_string(ptr: u64, max: usize) -> Result<(usize, u8), i64> {
+    /// Bytes read at a time: a page is a multiple of it.
+    const PIECE: usize = 64;
+    let mut first = 0;
+    let mut len = 0;
+    while len <= max {
+        let at = ptr.wrapping_add(len as u64);
+        let mut piece = [0u8; PIECE];
+        let piece = &mut piece[at as usize % PIECE..];
+        if !task::copy_in(at, piece) {
             return Err(-EFAULT);
         }
-        if byte[0] == 0 {
-            return Ok(i);
+        if len == 0 {
+            first = piece[0];
         }
-        *out = byte[0];
+        if let Some(end) = piece.iter().position(|&b| b == 0) {
+            len += end;
+            return if len <= max {
+                Ok((len, first))
+            } else {
+                Err(-ENAMETOOLONG)
+            };
+        }
+        len += piece.len();
     }
     Err(-ENAMETOOLONG)
 }

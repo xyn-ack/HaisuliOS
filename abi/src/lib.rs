@@ -571,6 +571,14 @@ pub const KMSG_TASK_FAULT: u64 = 3;
 /// program): the memory server may take it apart ([`nr::VM_SPACE_DESTROY`]).
 pub const KMSG_SPACE_FREE: u64 = 4;
 
+/// Kernel notification to the file system server: `[PID_KERNEL, KMSG_FILES_CLOSED, handles]`.
+///
+/// Nothing refers to the open files with these handles (a bit each) any more. The server hears of
+/// it with the next message that it receives, before any call that comes later; closing a file does
+/// not wake it. Some of them it may not have opened.
+pub const KMSG_FILES_CLOSED: u64 = 5;
+const _: () = assert!(vfs::MAX_OPEN <= 64, "handles are bits of a word");
+
 /// The lowest address of user space, the same on every architecture (on x86_64, the addresses
 /// below are the kernel's).
 pub const USER_BASE: u64 = 0x0000_0080_0000_0000;
@@ -1350,56 +1358,92 @@ pub mod svc {
     /// manager*, the only task that may use the memory calls (`VM_MAP`, ...), and the one it
     /// forwards page faults and the memory system calls to.
     pub const MM: u64 = 3;
-    /// The file system server (see [`vfs`](super::vfs)). The kernel panics if it ends.
+    /// The file system server (see [`vfs`](super::vfs)): the kernel forwards the system calls for
+    /// files to it, and panics if it ends.
     pub const VFS: u64 = 4;
     /// Number of service slots (ids are `1..MAX`).
     pub const MAX: u64 = 8;
 }
 
-/// File system server protocol (`IPC_CALL` operations).
+/// File system server protocol.
 ///
-/// The operation, an open file's *handle* and `O_*` flags travel together in the call's first word
-/// ([`request`](vfs::request)): so the call's buffer is exactly the client's data, and the server
-/// copies straight between that and the file.
+/// Only the kernel makes these calls, on behalf of a thread that uses a file ([`message`]'s
+/// [`FORWARDED`](message::FORWARDED); the server refuses others): it keeps the file descriptors,
+/// and picks the *handle* that names an open file. When nothing refers to a file any more, it tells
+/// the server with [`KMSG_FILES_CLOSED`].
 ///
-/// A handle belongs to the task that opened it; another task's is `-EBADF`.
+/// The operation, the handles and `O_*` flags travel together in the call's first word
+/// ([`Request`](vfs::Request)): so the call's buffer is exactly the thread's data, and the server
+/// copies straight between that and the file. The server can only read the buffer of `OP_OPEN` and
+/// `OP_WRITE`, and only write that of `OP_READ` and `OP_GETDENTS`.
 pub mod vfs {
-    /// Opens the path in the buffer (without a NUL) with `flags`, as `openat` does: a relative path
-    /// starts at the directory `handle`, or at the root for [`NO_HANDLE`]. The reply is the handle
-    /// of the open file.
+    /// Opens the path in the buffer (without a NUL) with `flags`, as `openat` does, under the
+    /// handle in the request, which is not in use. A relative path starts at the directory `dir`,
+    /// or at the root for [`NO_HANDLE`].
     pub const OP_OPEN: u64 = 1;
-    /// Closes `handle`.
-    pub const OP_CLOSE: u64 = 2;
-    /// Reads from `handle` at its offset into the buffer; the reply is the number of bytes, 0 at
+    /// Reads from the file at its offset into the buffer; the reply is the number of bytes, 0 at
     /// the end of the file.
-    pub const OP_READ: u64 = 3;
-    /// Writes the buffer to `handle` at its offset, or at the end of the file if it was opened with
+    pub const OP_READ: u64 = 2;
+    /// Writes the buffer to the file at its offset, or at its end if it was opened with
     /// `O_APPEND`; the reply is the number of bytes.
-    pub const OP_WRITE: u64 = 4;
-    /// Reads entries of the directory `handle` into the buffer, as `getdents64` does; the reply is
-    /// the number of bytes, 0 at the end.
-    pub const OP_GETDENTS: u64 = 5;
+    pub const OP_WRITE: u64 = 3;
+    /// Reads entries of the directory into the buffer, as `getdents64` does; the reply is the
+    /// number of bytes, 0 at the end.
+    pub const OP_GETDENTS: u64 = 4;
 
+    /// The most open files in the system: handles are smaller.
+    pub const MAX_OPEN: usize = 64;
     /// No handle.
     pub const NO_HANDLE: u64 = (1 << HANDLE_BITS) - 1;
 
-    /// The first word of a call: the operation in the lowest bits, then the handle, then the flags.
+    /// The first word of a call: the operation in the lowest bits, then the handle, then the
+    /// directory's handle, then the flags.
     const OP_BITS: u32 = 8;
-    const HANDLE_BITS: u32 = 24;
+    const HANDLE_BITS: u32 = 12;
+    const DIR_SHIFT: u32 = OP_BITS + HANDLE_BITS;
+    const FLAGS_SHIFT: u32 = DIR_SHIFT + HANDLE_BITS;
 
-    /// The first word of a call for operation `op` on `handle`, with `flags` (of which the lower 32
-    /// bits count).
-    pub const fn request(op: u64, handle: u64, flags: u64) -> u64 {
-        op | (handle & NO_HANDLE) << OP_BITS | flags << (OP_BITS + HANDLE_BITS)
+    /// What the first word of a call says.
+    #[derive(Clone, Copy)]
+    pub struct Request {
+        /// The operation.
+        pub op: u64,
+        /// The file.
+        pub handle: u64,
+        /// The directory that a relative path starts at (`OP_OPEN` only).
+        pub dir: u64,
+        /// `O_*` flags, of which the lower 32 bits count (`OP_OPEN` only).
+        pub flags: u64,
     }
 
-    /// The operation, handle and flags in the first word of a call.
-    pub const fn parse(word: u64) -> (u64, u64, u64) {
-        (
-            word & ((1 << OP_BITS) - 1),
-            word >> OP_BITS & NO_HANDLE,
-            word >> (OP_BITS + HANDLE_BITS),
-        )
+    impl Request {
+        /// Operation `op` on `handle`.
+        pub const fn new(op: u64, handle: u64) -> Request {
+            Request {
+                op,
+                handle,
+                dir: NO_HANDLE,
+                flags: 0,
+            }
+        }
+
+        /// The first word of the call.
+        pub const fn word(self) -> u64 {
+            self.op
+                | (self.handle & NO_HANDLE) << OP_BITS
+                | (self.dir & NO_HANDLE) << DIR_SHIFT
+                | self.flags << FLAGS_SHIFT
+        }
+
+        /// The request in the first word of a call.
+        pub const fn parse(word: u64) -> Request {
+            Request {
+                op: word & ((1 << OP_BITS) - 1),
+                handle: word >> OP_BITS & NO_HANDLE,
+                dir: word >> DIR_SHIFT & NO_HANDLE,
+                flags: word >> FLAGS_SHIFT,
+            }
+        }
     }
 }
 

@@ -78,16 +78,17 @@ use crate::program::{self, Args};
 use crate::sync::{Guard, Lock};
 use crate::upcall::{is_user_address, Upcall};
 use crate::vmm::AddressSpace;
-use crate::{elf, fs, irq, tlb, vmm};
+use crate::{elf, files, irq, tlb, vmm};
 use core::hint::spin_loop;
 use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use haisuli_abi::clone::THREAD_FLAGS;
 use haisuli_abi::errno::*;
 use haisuli_abi::exec;
 use haisuli_abi::fcntl::{AT_FDCWD, F_DUPFD, F_GETFD, OPEN_MAX};
-use haisuli_abi::{message, nr, svc, task_state, upcall, TaskInfo, TASK_INFO_LEN};
+use haisuli_abi::{console, message, nr, svc, task_state, upcall, vfs, TaskInfo, TASK_INFO_LEN};
 use haisuli_abi::{ProgramImage, IMAGE_LEN};
-use haisuli_abi::{KMSG_IRQ, KMSG_SPACE_FREE, KMSG_TASK_EXIT, KMSG_TASK_FAULT, PID_KERNEL};
+use haisuli_abi::{KMSG_FILES_CLOSED, KMSG_IRQ, KMSG_SPACE_FREE};
+use haisuli_abi::{KMSG_TASK_EXIT, KMSG_TASK_FAULT, PID_KERNEL};
 
 /// Thread slots: every thread of every task. A task's id is its leader's slot + 1.
 pub(crate) const MAX_THREADS: usize = 64;
@@ -121,6 +122,18 @@ static CURRENT_TASK: [AtomicUsize; MAX_CPUS] = [const { AtomicUsize::new(IDLE) }
 
 /// The task id of the memory manager, once it has started (0 before): it is never another one.
 static MEMORY_MANAGER: AtomicU64 = AtomicU64::new(0);
+
+/// The task id of the file system server, once it has registered (0 before): it is never another
+/// one, for the kernel panics if it ends.
+static FILE_SERVER: AtomicU64 = AtomicU64::new(0);
+
+/// The open files (a bit for each handle) that each thread's system call holds a reference to
+/// ([`Description`]).
+///
+/// Only the thread itself changes its own, while it runs; when it ends, whoever ends it drops the
+/// references ([`Table::set_state`]): a thread that is killed while it waits for a server never
+/// runs again, and the variables on its kernel stack are never dropped.
+static USING: [AtomicU64; MAX_THREADS] = [const { AtomicU64::new(0) }; MAX_THREADS];
 
 /// The result of each thread's last call: set by `ipc_reply` (or to -EPIPE if the server dies,
 /// -EINTR if an upcall interrupts the call) under the scheduler's lock, before the thread
@@ -215,7 +228,7 @@ struct Call {
     received: bool,
     /// Whether an upcall may interrupt the call (a terminal `read`).
     interruptible: bool,
-    /// Whether the kernel made the call on the thread's behalf ([`forward`]).
+    /// Whether the kernel made the call on the thread's behalf ([`Origin`]).
     forwarded: bool,
     /// The address space of the caller's task when it called (which the memory manager learns
     /// with the message).
@@ -306,7 +319,7 @@ struct Task {
     threads: usize,
     /// Calls of other tasks that are copying from or to this task's memory.
     pins: usize,
-    /// File descriptors: the open file description each refers to ([`fs`]),
+    /// File descriptors: the open file description each refers to ([`files`]),
     /// or [`NO_FD`].
     fds: [u8; FDS],
     space: AddressSpace,
@@ -424,6 +437,9 @@ struct Table {
     /// ([`KMSG_SPACE_FREE`]); the first `released_len`.
     released: [AddressSpace; RELEASED_MAX],
     released_len: usize,
+    /// Open files (a bit for each handle) that nothing refers to any more, not yet reported to the
+    /// file system server ([`KMSG_FILES_CLOSED`]).
+    closed: u64,
     /// Whether the CPUs may run threads yet (see [`start`]).
     started: bool,
     /// Where the search for a free slot starts: after the last one taken. Ids are handed out
@@ -437,6 +453,27 @@ impl Table {
         self.in_state[self.threads[slot].state as usize] &= !(1 << slot);
         self.in_state[state as usize] |= 1 << slot;
         self.threads[slot].state = state;
+        if state == State::Exited {
+            for file in slots(USING[slot].swap(0, Ordering::Relaxed)) {
+                self.release_file(file as u8);
+            }
+        }
+    }
+
+    /// Drops a reference to open file `handle`. The last one closes the file: the file system
+    /// server hears of it with its next message. Nothing before that can tell the difference, so
+    /// it is not woken up.
+    fn release_file(&mut self, handle: u8) {
+        if files::release(handle) {
+            self.file_closed(handle);
+        }
+    }
+
+    /// Notes that nothing refers to open file `handle` any more, and frees the handle: the server
+    /// hears that the file is closed before it is asked to open another one under it.
+    fn file_closed(&mut self, handle: u8) {
+        self.closed |= 1 << handle;
+        files::free(handle);
     }
 
     /// Puts `thread` into `slot`.
@@ -629,8 +666,9 @@ impl Table {
         }
         match self.live_slot(tid) {
             Some(slot) if slot == self.my_task() => Err(-EINVAL),
-            // The memory manager is no process: nobody controls it.
+            // The memory manager and the file system server are no processes: nobody controls them.
             Some(slot) if Some(slot) == self.mm_slot() => Err(-EPERM),
+            Some(_) if tid == FILE_SERVER.load(Ordering::Relaxed) => Err(-EPERM),
             Some(slot) => Ok(slot),
             None => Err(-ESRCH),
         }
@@ -745,6 +783,7 @@ static TABLE: Lock<Table> = Lock::new(Table {
     faulted: 0,
     released: [AddressSpace::NONE; RELEASED_MAX],
     released_len: 0,
+    closed: 0,
     started: false,
     next_slot: 0,
 });
@@ -831,15 +870,13 @@ pub(crate) fn cpus_online() -> usize {
 /// Starts the memory server, the first ELF boot module, as the memory manager: privileged, and
 /// registered as [`svc::MM`] for good. It starts the other boot modules itself.
 ///
-/// A module that is not an ELF file is the boot ramdisk, a ustar archive: it is unpacked into
-/// the file system ([`fs::init`]) first.
+/// A module that is not an ELF file is the boot ramdisk, which the file system server unpacks.
 ///
 /// # Panics
 ///
 /// Panics if there is no ELF module, or it cannot be started: there is no system without it.
 pub(crate) fn start_memory_server() {
     let ramdisk = Board::modules().find(|m| !elf::is_elf(m.data));
-    fs::init(ramdisk.map_or(&[][..], |r| r.data));
     let Some(m) = Board::modules().find(|m| elf::is_elf(m.data)) else {
         panic!("no runnable boot modules (boot with the modules listed in the README)");
     };
@@ -908,7 +945,7 @@ pub(crate) fn boot_module(index: u64) -> Result<(&'static [u8], &'static [u8]), 
 /// Descriptors 0, 1 and 2 on the terminal, and nothing else.
 fn console_fds() -> [u8; FDS] {
     let mut fds = [NO_FD; FDS];
-    fds[..3].fill(fs::CONSOLE as u8);
+    fds[..3].fill(files::CONSOLE);
     fds
 }
 
@@ -1195,7 +1232,7 @@ fn end_task(t: &mut Table, slot: usize, why: Option<Why>) {
         // Nobody else knows where any page of memory is.
         panic!("the memory server ended");
     }
-    if t.services[svc::VFS as usize] == t.tasks[slot].id {
+    if t.tasks[slot].id == FILE_SERVER.load(Ordering::Relaxed) {
         // It has the files, and nowhere to get them back from.
         panic!("the file system server ended");
     }
@@ -1256,41 +1293,31 @@ fn exit_current() -> ! {
     unreachable!("an exited thread was resumed");
 }
 
-/// What [`reap`] leaves for its caller to free outside the lock.
-struct Dead {
-    fds: [u8; FDS],
-}
-
 /// Frees what dying tasks held, once nothing uses it any more (see the module documentation):
 /// their file descriptors, and their address spaces, which go back to the memory manager.
 ///
 /// Called after every context switch and while idling, and by whatever drops the last use.
 pub(crate) fn reap() {
     while DYING.load(Ordering::Relaxed) != 0 {
-        let dead = {
-            let mut t = table();
-            if t.released_len == RELEASED_MAX {
-                return; // Until the memory manager has taken the ones before.
-            }
-            let Some(slot) = (0..MAX_THREADS).find(|&slot| reapable(&t, slot)) else {
-                return;
-            };
-            for i in t.threads_in(State::Exited) {
-                if t.threads[i].task == slot {
-                    t.set_thread(i, Thread::EMPTY);
-                }
-            }
-            let p = &mut t.tasks[slot];
-            let dead = Dead { fds: p.fds };
-            let space = p.space;
-            *p = Task::EMPTY;
-            release_space(&mut t, space);
-            DYING.fetch_sub(1, Ordering::Relaxed);
-            dead
-        };
-        for &ofd in dead.fds.iter().filter(|&&fd| fd != NO_FD) {
-            fs::release(ofd as usize);
+        let mut t = table();
+        if t.released_len == RELEASED_MAX {
+            return; // Until the memory manager has taken the ones before.
         }
+        let Some(slot) = (0..MAX_THREADS).find(|&slot| reapable(&t, slot)) else {
+            return;
+        };
+        for i in t.threads_in(State::Exited) {
+            if t.threads[i].task == slot {
+                t.set_thread(i, Thread::EMPTY);
+            }
+        }
+        let Task { fds, space, .. } = t.tasks[slot];
+        t.tasks[slot] = Task::EMPTY;
+        for file in fds.into_iter().filter(|&file| file != NO_FD) {
+            t.release_file(file);
+        }
+        release_space(&mut t, space);
+        DYING.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -1428,103 +1455,122 @@ pub(crate) fn sched_getaffinity(pid: u64, len: u64, mask: u64) -> i64 {
 ///
 /// Another thread of the task may close the descriptor meanwhile: the description stays
 /// until the reference is dropped, and cannot be reused (for another task's file, say) before.
-pub(crate) struct Description(usize);
+/// The thread itself may be killed while it waits for a server: so the reference is noted in
+/// [`USING`]. A thread holds at most one to the same description.
+pub(crate) struct Description(u8);
 
 impl Description {
-    /// The description's index in [`fs`].
-    pub(crate) fn index(&self) -> usize {
-        self.0
+    /// The running thread's reference to `file`, which was counted for it already.
+    fn hold(file: u8) -> Description {
+        if file != files::CONSOLE {
+            USING[current_thread()].fetch_or(1 << file, Ordering::Relaxed);
+        }
+        Description(file)
     }
 
-    /// Hands the reference over to a file descriptor.
-    fn into_fd_reference(self) -> usize {
-        let ofd = self.0;
+    /// Whether it is the terminal's, which the console server serves.
+    pub(crate) fn is_console(&self) -> bool {
+        self.0 == files::CONSOLE
+    }
+
+    /// Hands the reference over to the caller.
+    fn into_reference(self) -> u8 {
+        let file = self.0;
         core::mem::forget(self);
-        ofd
+        if file != files::CONSOLE {
+            USING[current_thread()].fetch_and(!(1 << file), Ordering::Relaxed);
+        }
+        file
     }
 }
 
 impl Drop for Description {
     fn drop(&mut self) {
-        fs::release(self.0);
+        let file = Description(self.0).into_reference();
+        if files::release(file) {
+            table().file_closed(file);
+        }
     }
 }
 
 /// The open file description that the caller's descriptor `fd` refers to.
 pub(crate) fn description(fd: u64) -> Option<Description> {
     let t = table();
-    match t.cur().fds.get(fd as usize) {
-        Some(&ofd) if ofd != NO_FD => {
-            fs::retain(ofd as usize);
-            Some(Description(ofd as usize))
-        }
-        _ => None,
+    let &file = t.cur().fds.get(fd as usize)?;
+    if file == NO_FD {
+        return None;
     }
+    files::retain(file);
+    Some(Description::hold(file))
 }
 
-/// Gives description `ofd` the caller's lowest free descriptor that is at
-/// least `min`, handing over the reference the caller holds.
-fn install_fd(ofd: usize, min: u64) -> i64 {
-    let fd = {
-        let mut t = table();
-        let fds = &mut t.cur_mut().fds;
-        let fd = (min as usize..FDS).find(|&fd| fds[fd] == NO_FD);
-        if let Some(fd) = fd {
-            fds[fd] = ofd as u8;
-        }
-        fd
+/// Gives `file` the caller's lowest free descriptor that is at least `min`.
+fn install_fd(file: Description, min: u64) -> i64 {
+    let mut t = table();
+    let fds = &mut t.cur_mut().fds;
+    let Some(fd) = (min as usize..FDS).find(|&fd| fds[fd] == NO_FD) else {
+        drop(t);
+        return -EMFILE; // Which drops `file`.
     };
-    match fd {
-        Some(fd) => fd as i64,
-        None => {
-            fs::release(ofd);
-            -EMFILE
-        }
-    }
+    fds[fd] = file.into_reference();
+    fd as i64
 }
 
-/// Opens a file (the `openat` system call), given the path the caller passed.
+/// Opens a file (the `openat` system call), whose path is the `len` bytes at user address `path`.
 ///
 /// A relative path starts at directory `dirfd` (which must be open: `-EBADF`), or at the root
-/// for [`AT_FDCWD`]; an absolute path ignores `dirfd`.
-pub(crate) fn openat(dirfd: u64, path: &[u8], flags: u64) -> i64 {
-    let dir = if path.starts_with(b"/") || dirfd == AT_FDCWD {
+/// for [`AT_FDCWD`]; an `absolute` path ignores `dirfd`.
+pub(crate) fn openat(dirfd: u64, path: u64, len: u64, absolute: bool, flags: u64) -> i64 {
+    let dir = if absolute || dirfd == AT_FDCWD {
         None
     } else {
         match description(dirfd) {
-            Some(dir) => Some(dir),
             None => return -EBADF,
+            Some(dir) if dir.is_console() => return -ENOTDIR,
+            dir => dir,
         }
     };
-    match fs::open(dir.as_ref().map(Description::index), path, flags) {
-        Ok(ofd) => install_fd(ofd, 0),
-        Err(e) => e,
+    let Some(handle) = files::take() else {
+        return -ENFILE;
+    };
+    let file = Description::hold(handle);
+    let request = vfs::Request {
+        dir: dir.as_ref().map_or(vfs::NO_HANDLE, |dir| dir.0 as u64),
+        flags,
+        ..vfs::Request::new(vfs::OP_OPEN, handle as u64)
+    };
+    match call_file_server(request, path, len, Access::ReadOnly) {
+        0 => install_fd(file, 0),
+        e => {
+            files::free(file.into_reference()); // The server has nothing to close.
+            e
+        }
     }
 }
 
 /// Closes descriptor `fd` (the `close` system call).
 pub(crate) fn close(fd: u64) -> i64 {
-    let ofd = {
-        let mut t = table();
-        match t.cur_mut().fds.get_mut(fd as usize) {
-            Some(slot) if *slot != NO_FD => core::mem::replace(slot, NO_FD),
-            _ => return -EBADF,
+    let mut t = table();
+    match t.cur_mut().fds.get_mut(fd as usize) {
+        Some(slot) if *slot != NO_FD => {
+            let file = core::mem::replace(slot, NO_FD);
+            t.release_file(file);
+            0
         }
-    };
-    fs::release(ofd as usize);
-    0
+        _ => -EBADF,
+    }
 }
 
 /// Duplicates `fd` onto the lowest free descriptor that is at least `min`
 /// (the `dup` system call, and `fcntl(F_DUPFD)`).
 pub(crate) fn dup(fd: u64, min: u64) -> i64 {
-    let Some(ofd) = description(fd) else {
+    let Some(file) = description(fd) else {
         return -EBADF;
     };
     if min >= FDS as u64 {
         return -EINVAL;
     }
-    install_fd(ofd.into_fd_reference(), min)
+    install_fd(file, min)
 }
 
 /// Makes `newfd` refer to what `fd` refers to, closing it first (the `dup3` system call).
@@ -1541,7 +1587,7 @@ pub(crate) fn dup3(fd: u64, newfd: u64, flags: u64) -> i64 {
 /// Makes `newfd` refer to what `fd` refers to, closing it first (the `dup2`
 /// system call, and [`dup3`]).
 pub(crate) fn dup2(fd: u64, newfd: u64) -> i64 {
-    let Some(ofd) = description(fd) else {
+    let Some(file) = description(fd) else {
         return -EBADF;
     };
     if newfd >= FDS as u64 {
@@ -1550,10 +1596,11 @@ pub(crate) fn dup2(fd: u64, newfd: u64) -> i64 {
     if fd == newfd {
         return newfd as i64;
     }
-    let ofd = ofd.into_fd_reference();
-    let old = core::mem::replace(&mut table().cur_mut().fds[newfd as usize], ofd as u8);
+    let mut t = table();
+    let slot = &mut t.cur_mut().fds[newfd as usize];
+    let old = core::mem::replace(slot, file.into_reference());
     if old != NO_FD {
-        fs::release(old as usize);
+        t.release_file(old);
     }
     newfd as i64
 }
@@ -1598,8 +1645,8 @@ pub(crate) fn task_fork(client: u64, space: u64) -> i64 {
     let parent = &t.tasks[t.threads[cslot].task];
     let (fds, name) = (parent.fds, parent.name);
     // The copy's descriptors refer to the same descriptions.
-    for &ofd in fds.iter().filter(|&&fd| fd != NO_FD) {
-        fs::retain(ofd as usize);
+    for &file in fds.iter().filter(|&&file| file != NO_FD) {
+        files::retain(file);
     }
     let mut frame = context::user_frame(cslot);
     frame.set_return(0); // The result of the copy's call.
@@ -2092,7 +2139,15 @@ pub(crate) fn forward(op: u64, args: [u64; 6]) -> i64 {
     if mm == 0 {
         return -ENOSYS;
     }
-    call(mm, op, 0, 0, Access::ReadOnly, false, Some(args))
+    call(
+        mm,
+        op,
+        0,
+        0,
+        Access::ReadOnly,
+        false,
+        Origin::Forwarded(args),
+    )
 }
 
 /// Returns to user mode after a page fault that the memory manager resolved ([`page_fault`]), with
@@ -2269,7 +2324,8 @@ fn notification(from: u64, a: u64, b: u64) -> Message {
 /// Waits for the next message and writes it to `out` (the `ipc_recv` system call).
 ///
 /// Delivers, in order of priority: for the memory manager the address spaces that nothing uses
-/// any more (`[0, KMSG_SPACE_FREE, space, 0]`), IRQ notifications `[0, KMSG_IRQ, line, 0]`,
+/// any more (`[0, KMSG_SPACE_FREE, space, 0]`), for the file system server the files that are
+/// closed (`[0, KMSG_FILES_CLOSED, handles, 0]`), IRQ notifications `[0, KMSG_IRQ, line, 0]`,
 /// for the task manager the reports of ended tasks (`[0, KMSG_TASK_EXIT, tid, 0]`
 /// and `[0, KMSG_TASK_FAULT, tid, 0]`), mailbox messages `[task, a, b, task]`, then the oldest
 /// pending call `[client thread, op, len, client task, ...]`.
@@ -2330,6 +2386,10 @@ fn next_message(t: &mut Table) -> Option<Message> {
         t.released_len -= 1;
         let space = t.released[t.released_len];
         return Some(notification(PID_KERNEL, KMSG_SPACE_FREE, space.root()));
+    }
+    if t.closed != 0 && t.tasks[my].id == FILE_SERVER.load(Ordering::Relaxed) {
+        let handles = core::mem::take(&mut t.closed);
+        return Some(notification(PID_KERNEL, KMSG_FILES_CLOSED, handles));
     }
     let me = &mut t.tasks[my];
     if me.irq_pending != 0 {
@@ -2406,11 +2466,21 @@ pub(crate) fn ipc_call(
     access: Access,
     interruptible: bool,
 ) -> i64 {
-    call(dest, op, buf, len, access, interruptible, None)
+    call(dest, op, buf, len, access, interruptible, Origin::Thread)
 }
 
-/// [`ipc_call`], or, with `forwarded` arguments, a call that the kernel makes on the thread's
-/// behalf ([`forward`]).
+/// Whose call it is, as its server sees it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    /// The thread's own, as far as the server knows.
+    Thread,
+    /// The kernel's, on the thread's behalf ([`message::FORWARDED`]).
+    Kernel,
+    /// The same, and the message carries these arguments instead of the start of the buffer.
+    Forwarded([u64; 6]),
+}
+
+/// [`ipc_call`], for a call of any origin.
 fn call(
     dest: u64,
     op: u64,
@@ -2418,7 +2488,7 @@ fn call(
     len: u64,
     access: Access,
     interruptible: bool,
-    forwarded: Option<[u64; 6]>,
+    origin: Origin,
 ) -> i64 {
     let space = current_space();
     // The buffer's pages present: the server reaches it while the caller waits.
@@ -2426,7 +2496,7 @@ fn call(
         return -EFAULT;
     }
     let mut data = [0u64; message::DATA_WORDS];
-    if let Some(args) = forwarded {
+    if let Origin::Forwarded(args) = origin {
         data[..args.len()].copy_from_slice(&args);
     } else if access.allows(false) && len > 0 {
         let mut bytes = [0u8; message::DATA_LEN];
@@ -2459,7 +2529,7 @@ fn call(
         seq: t.call_seq,
         received: false,
         interruptible,
-        forwarded: forwarded.is_some(),
+        forwarded: origin != Origin::Thread,
         space,
         data,
     };
@@ -2544,6 +2614,9 @@ pub(crate) fn svc_register(id: u64) -> i64 {
         return -EBUSY;
     }
     t.services[id as usize] = me;
+    if id == svc::VFS {
+        FILE_SERVER.store(me, Ordering::Relaxed);
+    }
     for i in t.threads_in(State::BlockedService) {
         t.set_state(i, State::Ready); // They retry their lookup.
     }
@@ -2604,11 +2677,40 @@ pub(crate) fn svc_wait(id: u64) -> i64 {
 /// A `read` may wait for a long time, for someone to type a line, so an
 /// upcall interrupts it; a `write` always completes.
 pub(crate) fn console_call(op: u64, buf: u64, len: u64, access: Access) -> i64 {
-    let interruptible = op == haisuli_abi::console::OP_READ;
+    let interruptible = op == console::OP_READ;
     match wait_for_service(svc::CONSOLE, interruptible) {
         // The console server itself must drive the hardware directly (a call
         // to itself fails with EDEADLK).
         tid if tid > 0 => ipc_call(tid as u64, op, buf, len, access, interruptible),
         e => e,
     }
+}
+
+/// Forwards operation `op` on an open file, with the caller's buffer `buf[..len]`, to the file
+/// system server, as a call that the thread makes ([`Origin::Kernel`]).
+///
+/// It is not interruptible: the server never waits for anything but memory.
+pub(crate) fn file_call(op: u64, file: &Description, buf: u64, len: u64, access: Access) -> i64 {
+    call_file_server(vfs::Request::new(op, file.0 as u64), buf, len, access)
+}
+
+/// Makes the call for `request` to the file system server, waiting for it to register first:
+/// during boot, init may be faster.
+fn call_file_server(request: vfs::Request, buf: u64, len: u64, access: Access) -> i64 {
+    let server = match FILE_SERVER.load(Ordering::Relaxed) {
+        0 => match wait_for_service(svc::VFS, false) {
+            tid if tid > 0 => tid as u64,
+            e => return e,
+        },
+        tid => tid,
+    };
+    call(
+        server,
+        request.word(),
+        buf,
+        len,
+        access,
+        false,
+        Origin::Kernel,
+    )
 }

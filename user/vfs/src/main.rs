@@ -7,12 +7,11 @@
 //! [`FileSystem`] trait: so far there is one, in RAM ([`ramfs`]), which the server fills from the
 //! boot ramdisk ([`ramdisk`]) when it starts.
 //!
-//! Clients open a path with a call, and get a *handle*, which names the open file in later calls
-//! (see [`haisuli_rt::abi::vfs`]). A handle belongs to the task that opened it. The call's buffer
-//! is exactly the client's data, and the server copies straight between it and the pages of the
-//! file; a path or a write that is short comes with the message.
-//!
-//! Programs do not call it yet: their files are still the kernel's.
+//! Its client is the kernel, which keeps the file descriptors and forwards the system calls for
+//! files as calls that the threads make (see [`haisuli_rt::abi::vfs`]): it names an open file by a
+//! *handle*, and says when nothing refers to it any more. The call's buffer is exactly the
+//! program's, and the server copies straight between it and the pages of the file; a path or a
+//! write that is short comes with the message.
 //!
 //! The server is a boot module, because it cannot be loaded from itself. It is no POSIX process
 //! (the process server does not list it), so no signal reaches it: like the memory server, it is
@@ -27,14 +26,15 @@
 
 use core::fmt::Write;
 use haisuli_rt::abi::errno::{
-    EBADF, EEXIST, EFAULT, EINVAL, EISDIR, ENAMETOOLONG, ENFILE, ENOENT, ENOSYS, ENOTDIR,
+    EBADF, EEXIST, EFAULT, EINVAL, EISDIR, ENAMETOOLONG, ENOENT, ENOSYS, ENOTDIR, EPERM,
 };
 use haisuli_rt::abi::fcntl::{
     DIRENT_HEADER, DT_DIR, DT_REG, O_ACCMODE, O_APPEND, O_CREAT, O_DIRECTORY, O_EXCL, O_RDONLY,
     O_RDWR, O_TRUNC, O_WRONLY, PATH_MAX,
 };
-use haisuli_rt::abi::vfs::{self, NO_HANDLE, OP_CLOSE, OP_GETDENTS, OP_OPEN, OP_READ, OP_WRITE};
-use haisuli_rt::abi::{svc, PID_KERNEL};
+use haisuli_rt::abi::message::FORWARDED;
+use haisuli_rt::abi::vfs::{Request, MAX_OPEN, NO_HANDLE, OP_GETDENTS, OP_OPEN, OP_READ, OP_WRITE};
+use haisuli_rt::abi::{svc, KMSG_FILES_CLOSED, PID_KERNEL};
 use haisuli_rt::io::{BufWriter, Sink};
 use haisuli_rt::sys::{self, Message};
 use path::Path;
@@ -46,8 +46,6 @@ mod ramfs;
 
 haisuli_rt::entry!(main);
 
-/// Most open files, of all tasks together.
-const MAX_OPEN: usize = 64;
 /// Bytes of directory entries that one call returns at most.
 const LISTING: usize = 2048;
 
@@ -102,8 +100,8 @@ pub(crate) trait FileSystem {
 /// An open file: a node, an offset and an access mode (a POSIX *open file description*).
 #[derive(Clone, Copy)]
 struct Open {
-    /// The task that opened it; 0 if the entry is free.
-    owner: u64,
+    /// Whether the handle is open.
+    used: bool,
     node: Node,
     /// The next byte to read or write; for a directory, the position of the next entry.
     offset: usize,
@@ -114,7 +112,7 @@ struct Open {
 
 impl Open {
     const FREE: Open = Open {
-        owner: 0,
+        used: false,
         node: 0,
         offset: 0,
         read: false,
@@ -160,39 +158,48 @@ impl Server {
 
     /// Handles a request; returns the reply's status.
     fn serve(&mut self, m: &Message) -> i64 {
-        let (op, handle, flags) = vfs::parse(m.a);
-        let result = match op {
-            OP_OPEN => self.open(m, handle, flags),
-            OP_CLOSE => self.file(m, handle).map(|i| {
-                self.open[i] = Open::FREE;
-                0
-            }),
-            OP_READ => self.file(m, handle).and_then(|i| self.read(m, i)),
-            OP_WRITE => self.file(m, handle).and_then(|i| self.write(m, i)),
-            OP_GETDENTS => self.file(m, handle).and_then(|i| self.getdents(m, i)),
+        if m.flags & FORWARDED == 0 {
+            return -EPERM; // Handles are the kernel's.
+        }
+        let request = Request::parse(m.a);
+        let result = match request.op {
+            OP_OPEN => self.open(m, &request).map(|()| 0),
+            OP_READ => self.file(request.handle).and_then(|i| self.read(m, i)),
+            OP_WRITE => self.file(request.handle).and_then(|i| self.write(m, i)),
+            OP_GETDENTS => self.file(request.handle).and_then(|i| self.getdents(m, i)),
             _ => Err(-ENOSYS),
         };
         result.map_or_else(|e| e, |n| n as i64)
     }
 
-    /// The open file that `handle` names: one that the client's task opened.
-    fn file(&self, m: &Message, handle: u64) -> Result<usize, i64> {
+    /// Closes the open files among `handles` (a bit each).
+    fn close(&mut self, handles: u64) {
+        for (i, open) in self.open.iter_mut().enumerate() {
+            if handles & 1 << i != 0 {
+                *open = Open::FREE;
+            }
+        }
+    }
+
+    /// The open file that `handle` names.
+    fn file(&self, handle: u64) -> Result<usize, i64> {
         self.open
             .get(handle as usize)
-            .filter(|open| open.owner != 0 && open.owner == m.task)
+            .filter(|open| open.used)
             .map(|_| handle as usize)
             .ok_or(-EBADF)
     }
 
-    /// `OP_OPEN`: opens the path in the call buffer with `O_*` `flags`; returns the handle.
+    /// `OP_OPEN`: opens the path in the call buffer with `O_*` flags, under the request's handle.
     ///
-    /// A relative path starts at the directory that `dir` names (`-ENOTDIR` if it is no
-    /// directory), or at the root for [`NO_HANDLE`].
+    /// A relative path starts at the request's directory (`-ENOTDIR` if it is none), or at the
+    /// root for [`NO_HANDLE`].
     ///
     /// As in POSIX: `O_CREAT` creates a missing file in an existing directory, `O_EXCL` fails if it
     /// exists, `O_TRUNC` empties it, `O_APPEND` makes every write go to its end and `O_DIRECTORY`
     /// insists on a directory. A directory can only be opened for reading (with `getdents64`).
-    fn open(&mut self, m: &Message, dir: u64, flags: u64) -> Result<usize, i64> {
+    fn open(&mut self, m: &Message, request: &Request) -> Result<(), i64> {
+        let flags = request.flags;
         let (read, write) = match flags & O_ACCMODE {
             O_RDONLY => (true, false),
             O_WRONLY => (false, true),
@@ -205,17 +212,19 @@ impl Server {
         if raw.contains(&0) {
             return Err(-EINVAL);
         }
-        let base = match dir {
+        let base = match request.dir {
             NO_HANDLE => &Path::ROOT,
             _ if raw.starts_with(b"/") => &Path::ROOT,
-            _ => {
-                let node = self.open[self.file(m, dir)?].node;
+            dir => {
+                let node = self.open[self.file(dir)?].node;
                 self.fs.directory(node).ok_or(-ENOTDIR)?
             }
         };
         let path = Path::parse(base, raw)?;
-        let free = self.open.iter().position(|open| open.owner == 0);
-        let handle = free.ok_or(-ENFILE)?;
+        let handle = request.handle as usize;
+        if handle >= MAX_OPEN {
+            return Err(-EBADF);
+        }
         let node = match self.fs.kind(&path) {
             Some(Kind::Dir) => {
                 if write || flags & O_CREAT != 0 {
@@ -244,14 +253,14 @@ impl Server {
             },
         };
         self.open[handle] = Open {
-            owner: m.task,
+            used: true,
             node,
             offset: 0,
             read,
             write,
             append: flags & O_APPEND != 0,
         };
-        Ok(handle)
+        Ok(())
     }
 
     /// `OP_READ`: fills the call buffer from open file `i`; returns how many bytes.
@@ -393,7 +402,12 @@ fn main(_: haisuli_rt::StartInfo) -> i32 {
     let mut reply = None;
     loop {
         reply = match sys::ipc_next(reply.take()) {
-            Ok(m) if m.sender == PID_KERNEL => None,
+            Ok(m) if m.sender == PID_KERNEL => {
+                if m.a == KMSG_FILES_CLOSED {
+                    server.close(m.b);
+                }
+                None
+            }
             Ok(m) => Some((m.sender, server.serve(&m))),
             Err(e) => {
                 log(format_args!("[vfs] ipc_recv failed: errno {}", e.0));

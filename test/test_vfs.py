@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: MIT
-"""File system server tests: `user/vfs`, which programs do not use yet.
+"""File system server tests: `user/vfs`, which has the files that programs use.
 
-The server unpacks the ramdisk for itself, next to the kernel's file system, and is called directly
-here, by `/bin/fs_test` (see `test_fs.py` for how it reports): it must have the same files.
+What programs may rely on of files is in `test_fs.py`, whoever serves them. Here is what matters
+because it is a server: how it starts, that it answers to the kernel alone, and that nothing it
+keeps for a process is left behind, or lost, whatever happens to the process.
 """
 import re
 
@@ -23,14 +24,22 @@ def test_it_is_not_a_process(sh):
     assert "vfs" not in sh.run("ps")
 
 
-def test_it_has_the_same_files_and_keeps_what_is_written(sh):
+def test_it_keeps_what_is_written(sh):
+    fs_test(sh, "storage")
+
+
+def test_paths_anywhere_in_memory_and_opens_that_fail(sh):
+    fs_test(sh, "paths")
+
+
+def test_it_answers_to_the_kernel_alone(sh):
     fs_test(sh, "server")
 
 
-def test_it_refuses_other_tasks_handles_and_bad_requests(sh):
-    fs_test(sh, "handles")
+def test_processes_killed_while_they_use_files_leave_none_open(sh):
+    fs_test(sh, "killed")
 
 
 @cpus(4)
-def test_it_serves_with_several_cpus(sh):
-    fs_test(sh, "server")
+def test_processes_killed_on_other_cpus_leave_none_open(sh):
+    fs_test(sh, "killed")

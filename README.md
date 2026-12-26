@@ -37,7 +37,8 @@ More documents:
 | Every CPU (SMP): started at boot, per-CPU state, APIC timer, IPIs; one preemptive scheduler for all | **init**: motd, then a job control shell (`user/init`) |
 | Task control for the task manager: copy, end, stop, continue, upcalls | Job control policy: who is in the foreground, what Ctrl-C means |
 |                                                       | Shell redirections (`>`, `>>`, `<`, `2>&1`) |
-| RAM file system (the unpacked ramdisk), file descriptors | Programs in `/bin` (`user/coreutils`, and the test programs `user/probe_test`, `user/smp_test`, `user/mm_test` and `user/fs_test`) |
+| File descriptors; forwarding the calls for files to the file system server | **File system server** (`user/vfs`): the files, in RAM, from the ramdisk; paths, open files and their offsets |
+|                                                       | Programs in `/bin` (`user/coreutils`, and the test programs `user/probe_test`, `user/smp_test`, `user/mm_test` and `user/fs_test`) |
 | IPC: async notifications + synchronous calls with data transfer |                                   |
 | IRQ forwarding, device grants to drivers (I/O ports)  |                                             |
 | ELF loader for the memory server alone (it loads every other program) |                     |
@@ -55,25 +56,23 @@ more threads), on all the CPUs, and the process server builds processes, with
 their pids, parents, exit statuses and signals, on top of them (see
 [Processes](docs/ARCHITECTURE.md#processes) and
 [CPUs and threads](docs/ARCHITECTURE.md#cpus-and-threads)). A task's file descriptors refer
-to files in the kernel's RAM file system or to the terminal; `read` and
-`write` on the terminal are forwarded, as IPC calls, to whichever task
-registered as the console service.
+to files or to the terminal; `read` and `write` are forwarded, as IPC calls, to
+the file system server or to whichever task registered as the console service.
 
-Next to move out of the kernel are the file system, whose server (`user/vfs`)
-already runs but is not used by programs yet, and the file descriptors; a libc (a musl port) and more drivers are planned too (see
-[TODO.md](TODO.md)).
+Next to move out of the kernel are the file descriptors; a libc (a musl port)
+and more drivers are planned too (see [TODO.md](TODO.md)).
 
 ## Layout
 
 ```
-kernel/           the kernel: boot, CPUs, memory, tasks and threads, IPC, the RAM file system
+kernel/           the kernel: boot, CPUs, memory, tasks and threads, IPC, file descriptors
 abi/              system call numbers (per architecture), errno values, IPC protocols and
                   device descriptions (kernel + user)
 user/rt/          user runtime: entry point, system calls, POSIX process calls, threads, print!,
                   device access; all of user space's assembly, in src/arch/
 user/mm/          memory server: the frame allocator, address spaces, programs, the memory calls
 user/proc/        process server: POSIX processes, signals and execve
-user/vfs/         file system server: the ramdisk's files in user space (not used by programs yet)
+user/vfs/         file system server: paths, open files, the RAM file system
 user/console/     console server (/sbin/console)
 user/init/        init (pid 1): /etc/motd, then a job control shell
 user/coreutils/   programs for /bin: echo, true, false, nproc
@@ -159,10 +158,10 @@ is `UART0 (IRQ 1)`, QEMU `virt`'s PL011; the rest is the same.
 HaisuliOS 0.5.0 - x86_64 microkernel
 [kernel] started task 1 (mm): 249 KiB image
 [kernel] ramdisk "initrd.tar": 350 KiB
-[kernel] 29577 frames (115 MiB) for the memory server
+[kernel] 31580 frames (123 MiB) for the memory server
 [kernel] 1 CPU online
 [kernel] entering user space
-[mm] serving memory: 29577 frames (115 MiB) free, bitmap allocator
+[mm] serving memory: 31580 frames (123 MiB) free, bitmap allocator
 [mm] started task 2 (init): 71 KiB image
 [mm] started task 3 (proc): 49 KiB image
 [mm] started task 4 (vfs): 44 KiB image
@@ -297,8 +296,8 @@ By design for v0.5; [TODO.md](TODO.md) has the plans for them.
   `MAP_SHARED`); `fork` copies every page that has memory (no copy-on-write);
   there is no swapping (nor a disk to swap to). The memory server is trusted and
   nothing restarts it: if it ended, the kernel would panic (as for the file
-  system server). The kernel's file system and the file system server each keep
-  8 MiB of their own, and the memory server tracks at most 40 address spaces
+  system server). The file system server
+  keeps 8 MiB of its own, and the memory server tracks at most 40 address spaces
   of up to 96 areas each.
 * The kernel debug log and the console server share COM1. Each message, and
   each piece of terminal output, goes out in one piece (the console server

@@ -56,7 +56,7 @@ endif
 # hands the machine's memory to, and which starts the next three; init (pid 1);
 # the process server, which implements POSIX processes and exec; and the file
 # system server: what it takes to load programs from the file system.
-# Everything else is in the ramdisk, a ustar archive that the kernel unpacks into its RAM file system:
+# Everything else is in the ramdisk, a ustar archive that the file system server unpacks:
 # rootfs/ (/etc/motd, /etc/servers), the system servers in /sbin (started by
 # the process server, see /etc/servers) and the programs in /bin.
 PROGRAMS := $(BUILD)/mm $(BUILD)/init $(BUILD)/proc $(BUILD)/vfs
