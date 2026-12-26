@@ -12,7 +12,7 @@ ELF     := $(REL)/haisulios
 
 # Programs in the ramdisk, by directory.
 SBIN     := console
-BIN      := echo true false nproc probe_test smp_test mm_test ipc_bench
+BIN      := echo true false nproc probe_test smp_test mm_test fs_test ipc_bench
 
 # CPUs of the machine that `make run` boots (up to 16).
 CPUS ?= 1
@@ -79,6 +79,7 @@ QEMU_FLAGS := $(MACHINE) -kernel $(IMG) -initrd "$(MODULES)" -m 128M -smp $(CPUS
 
 # The user crates, which build for every architecture.
 USER_CRATES := haisuli-abi haisuli-rt mm init proc console coreutils probe_test smp_test mm_test \
+               fs_test \
                ipc_bench
 
 .PHONY: all build run debug check bench portcheck rustfmt rustfmtcheck clean

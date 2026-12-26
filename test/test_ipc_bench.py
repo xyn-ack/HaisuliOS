@@ -57,5 +57,15 @@ def test_the_cost_of_requests_to_the_memory_server(sh):
 
 
 @icount
+def test_the_cost_of_opening_and_reading_files(sh):
+    check(sh, "open", "file-read")
+
+
+@icount
+def test_the_cost_of_writing_files(sh):
+    check(sh, "file-write")
+
+
+@icount
 def test_the_cost_of_fork_and_exec(sh):
     check(sh, "fork", "exec")

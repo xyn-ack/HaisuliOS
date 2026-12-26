@@ -72,5 +72,5 @@ A new syscall usually touches `abi`, `kernel/syscall.rs`, `user/rt/src/sys.rs` a
 - `unsafe` is allowed in the kernel only in `arch`, `platform` and `sync`; user programs deny or forbid it apart from marked exceptions, leaving it to `user/rt`. Every unsafe block needs a `// SAFETY:` comment.
 - Use `#[expect]`, not `#[allow]`, for lint exceptions.
 - Python tests: standard library only, PEP 8, 100 columns.
-- Tests are `test_*(sh)` functions, each on its own QEMU machine at the first shell prompt (`sh.run`, `sh.send`/`sh.expect`, `@cpus(n)`). Any panic or CPU exception in the transcript fails the test unless allowed with `sh.allow(marker)`. What the shell cannot reach goes in a case of `/bin/probe_test`, `/bin/smp_test` or `/bin/mm_test`. Architecture differences belong in `haisuli.ARCHES`.
+- Tests are `test_*(sh)` functions, each on its own QEMU machine at the first shell prompt (`sh.run`, `sh.send`/`sh.expect`, `@cpus(n)`). Any panic or CPU exception in the transcript fails the test unless allowed with `sh.allow(marker)`. What the shell cannot reach goes in a case of `/bin/probe_test`, `/bin/smp_test`, `/bin/mm_test` or `/bin/fs_test`. Architecture differences belong in `haisuli.ARCHES`.
 - User-visible changes are recorded in `CHANGELOG.md`, with the README, `docs/` and `TODO.md` kept in step.

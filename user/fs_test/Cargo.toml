@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: MIT
+
+[package]
+name = "fs_test"
+version = "0.5.0"
+edition = "2021"
+description = "HaisuliOS test program: files, directories and file descriptors"
+license = "MIT"
+
+[dependencies]
+haisuli-rt = { path = "../rt" }
+
+[lints]
+workspace = true

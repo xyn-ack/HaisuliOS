@@ -166,6 +166,7 @@ user/coreutils/    programs for /bin: echo, true, false, nproc
 user/probe_test/   /bin/probe_test: a test program for what the shell cannot reach
 user/smp_test/     /bin/smp_test: a test program for multiple CPUs and threads
 user/mm_test/      /bin/mm_test: a test program for the memory server
+user/fs_test/      /bin/fs_test: a test program for files and descriptors
 user/ipc_bench/    /bin/ipc_bench: a benchmark of IPC and what is built on it
 user/init/         init (pid 1): /etc/motd, then a job control shell
   src/words.rs     command line words: quotes, `$?`, `&`, redirection operators

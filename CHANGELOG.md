@@ -11,6 +11,9 @@ roadmap are in [TODO.md](TODO.md).
 - `make bench`: a benchmark of IPC and the calls built on it (`/bin/ipc_bench`, run by
   `test/bench_ipc.py`), in instructions per operation, or in time. `make check` holds every case to
   `test/ipc_baseline.json`.
+- `user/fs_test` (`/bin/fs_test`) and `test/test_fs.py`: what programs may rely on of files,
+  directories and descriptors, as tests, before the file system moves out of the kernel; and
+  `ipc_bench open`, `file-read N` and `file-write N`: what it costs.
 - `ipc_reply_recv`: `ipc_reply` and `ipc_recv` in one system call, which every server's loop uses.
 - `vm_copy` (0x102D), for the memory server: copies the memory of a range of one address space into
   another.

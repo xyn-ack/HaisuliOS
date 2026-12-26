@@ -19,6 +19,11 @@
 //! - `page`: `mmap` of one page, touching it, and `munmap`: three calls to the memory server.
 //! - `fault`: page faults that the memory server resolves (each gives memory to
 //!   [`WINDOW`] bytes).
+//! - `open`: `open` of a file, and `close`.
+//! - `file-read N`: `read` of the next `N` bytes of a file of [`MAX_FILE`] bytes, which is opened
+//!   again at its end.
+//! - `file-write N`: `write` of `N` bytes, to a file that is emptied (by opening it again) whenever
+//!   it has [`MAX_FILE`] bytes.
 //! - `fork`: a child that exits at once, and `waitpid`.
 //! - `exec`: the same, but the child runs `/bin/true`.
 //!
@@ -32,6 +37,7 @@
 
 use core::sync::atomic::{AtomicU64, Ordering};
 use haisuli_rt::abi::errno::{ECHILD, EINVAL, EIO};
+use haisuli_rt::abi::fcntl::{O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY};
 use haisuli_rt::abi::message::DATA_LEN;
 use haisuli_rt::abi::mman::{MAP_ANONYMOUS, MAP_PRIVATE, PROT_READ, PROT_WRITE};
 use haisuli_rt::abi::signal::SIG_BLOCK;
@@ -54,6 +60,11 @@ const WINDOW: u64 = 8 * PAGE;
 const PAGE: u64 = 4096;
 /// Page faults per mapping of the `fault` case, so that the mapping itself hardly counts.
 const FAULTS: u64 = 64;
+
+/// The file of the `file-read` and `file-write` cases.
+const FILE: &str = "/ipc_bench.data";
+/// Its largest size.
+const MAX_FILE: usize = 128 * 1024;
 
 /// Requests to the benchmark's server: reply at once.
 const OP_CALL: u64 = 1;
@@ -91,6 +102,9 @@ fn main(info: haisuli_rt::StartInfo) -> i32 {
         ("sigprocmask", None) => measure(1, || sys::sigprocmask(SIG_BLOCK, 0).map(drop)),
         ("page", None) => measure(1, || map_and_touch(PAGE)),
         ("fault", None) => measure(FAULTS, || map_and_touch(FAULTS * WINDOW)),
+        ("open", None) => measure(1, || sys::close(sys::open("/etc/motd", O_RDONLY)?)),
+        ("file-read", Some(n)) if (1..=MAX_LEN).contains(&n) => file_reads(n),
+        ("file-write", Some(n)) if (1..=MAX_LEN).contains(&n) => file_writes(n),
         ("fork", None) => measure(1, || child(|| 0)),
         ("exec", None) => measure(1, || {
             child(|| {
@@ -147,6 +161,7 @@ fn measure(each: u64, mut op: impl FnMut() -> Result<()>) -> Result<(u64, u64)> 
 }
 
 /// Measures calls `op` with a buffer of `len` bytes to a server in another task.
+#[inline(never)]
 fn calls(op: u64, len: usize) -> Result<(u64, u64)> {
     let me = sys::task_self();
     let pid = match sys::fork()? {
@@ -196,6 +211,57 @@ fn serve(client: u64) -> i32 {
             return i32::from(sys::ipc_reply(m.sender, status).is_err());
         }
         reply = Some((m.sender, status));
+    }
+}
+
+/// Measures reading a file `len` bytes at a time.
+///
+/// Never inlined, like [`file_writes`] and [`calls`]: their buffers would be on the stack in every
+/// case, and `fork` would copy them.
+#[inline(never)]
+fn file_reads(len: usize) -> Result<(u64, u64)> {
+    let mut buf = [0u8; MAX_LEN];
+    let fd = sys::open(FILE, O_WRONLY | O_CREAT)?;
+    for _ in 0..MAX_FILE / MAX_LEN {
+        transferred(sys::write(fd, &buf), MAX_LEN)?;
+    }
+    sys::close(fd)?;
+    let mut fd = sys::open(FILE, O_RDONLY)?;
+    let mut left = MAX_FILE;
+    measure(1, || {
+        if left < len {
+            sys::close(fd)?;
+            fd = sys::open(FILE, O_RDONLY)?;
+            left = MAX_FILE;
+        }
+        left -= len;
+        transferred(sys::read(fd, &mut buf[..len]), len)
+    })
+}
+
+/// Measures writing a file `len` bytes at a time.
+#[inline(never)]
+fn file_writes(len: usize) -> Result<(u64, u64)> {
+    let buf = [0u8; MAX_LEN];
+    let mut fd = sys::open(FILE, O_WRONLY | O_CREAT)?;
+    let mut left = MAX_FILE;
+    measure(1, || {
+        if left < len {
+            sys::close(fd)?;
+            fd = sys::open(FILE, O_WRONLY | O_TRUNC)?;
+            left = MAX_FILE;
+        }
+        left -= len;
+        transferred(sys::write(fd, &buf[..len]), len)
+    })
+}
+
+/// Whether a `read` or `write` transferred all `len` bytes.
+fn transferred(result: Result<usize>, len: usize) -> Result<()> {
+    if result? == len {
+        Ok(())
+    } else {
+        Err(Errno(EIO))
     }
 }
 

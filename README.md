@@ -37,7 +37,7 @@ More documents:
 | Every CPU (SMP): started at boot, per-CPU state, APIC timer, IPIs; one preemptive scheduler for all | **init**: motd, then a job control shell (`user/init`) |
 | Task control for the task manager: copy, end, stop, continue, upcalls | Job control policy: who is in the foreground, what Ctrl-C means |
 |                                                       | Shell redirections (`>`, `>>`, `<`, `2>&1`) |
-| RAM file system (the unpacked ramdisk), file descriptors | Programs in `/bin` (`user/coreutils`, and the test programs `user/probe_test`, `user/smp_test` and `user/mm_test`) |
+| RAM file system (the unpacked ramdisk), file descriptors | Programs in `/bin` (`user/coreutils`, and the test programs `user/probe_test`, `user/smp_test`, `user/mm_test` and `user/fs_test`) |
 | IPC: async notifications + synchronous calls with data transfer |                                   |
 | IRQ forwarding, device grants to drivers (I/O ports)  |                                             |
 | ELF loader for the memory server alone (it loads every other program) |                     |
@@ -79,6 +79,7 @@ user/coreutils/   programs for /bin: echo, true, false, nproc
 user/probe_test/  /bin/probe_test, a test program
 user/smp_test/    /bin/smp_test, a test program for multiple CPUs and threads
 user/mm_test/     /bin/mm_test, a test program for the memory server
+user/fs_test/     /bin/fs_test, a test program for files
 user/ipc_bench/   /bin/ipc_bench, a benchmark of IPC (make bench)
 rootfs/           contents of the boot ramdisk, besides the programs the build adds
 test/             tests (see docs/TESTING.md)

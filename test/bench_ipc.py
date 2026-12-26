@@ -40,6 +40,8 @@ CASES = (
     "sigprocmask",
     "page",
     "fault",
+    "open",
+    *(f"{case} {n}" for case in ("file-read", "file-write") for n in SIZES),
     "fork",
     "exec",
 )
@@ -142,7 +144,7 @@ def main():
         change = ""
         if case in old:
             change = f"{old[case]:12.0f} {100 * (cost / old[case] - 1):+7.1f}%"
-        print(f"{case:12} {cost:12.0f} {change}".rstrip(), flush=True)
+        print(f"{case:16} {cost:12.0f} {change}".rstrip(), flush=True)
     if args.save:
         write_json(args.save, {"setup": setup, "results": results})
     if args.update_baseline:

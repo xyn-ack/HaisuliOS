@@ -1,0 +1,48 @@
+# SPDX-License-Identifier: MIT
+"""File tests: files, directories and descriptors, beyond what the shell can reach.
+
+The test program `/bin/fs_test` (`user/fs_test`) makes the calls: `fs_test CASE` runs one case,
+prints `ok` or `FAIL` for each of its checks and then `CASE: passed` or `CASE: failed`, and exits
+with status 0 only if every check passed. See `user/fs_test/src/main.rs` for what each case does.
+
+The cases check what programs may rely on, whoever implements it, so that they hold while the file
+system moves from the kernel to a server.
+"""
+from haisuli import cpus
+
+
+def fs_test(sh, *args):
+    """Runs `fs_test ARGS...` and checks that the case passed."""
+    command = " ".join(("fs_test",) + args)
+    out = sh.run(command)
+    assert "FAIL" not in out and f"{args[0]}: passed\n" in out, f"`{command}` failed:\n{out}"
+    assert sh.run("echo $?") == "0\n", f"`{command}` failed:\n{out}"
+
+
+def test_open_flags_decide_what_a_descriptor_allows(sh):
+    fs_test(sh, "modes")
+
+
+def test_dup_and_fork_share_the_offset(sh):
+    fs_test(sh, "offsets")
+
+
+def test_large_unaligned_and_bad_buffers(sh):
+    fs_test(sh, "buffers")
+
+
+def test_the_largest_file_longest_path_and_most_descriptors(sh):
+    fs_test(sh, "limits")
+
+
+def test_a_process_that_ends_closes_its_files(sh):
+    fs_test(sh, "release")
+
+
+def test_a_directory_reads_the_same_in_pieces(sh):
+    fs_test(sh, "list")
+
+
+@cpus(4)
+def test_appends_from_several_processes_are_whole(sh):
+    fs_test(sh, "append", "4")

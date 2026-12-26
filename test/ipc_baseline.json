@@ -19,7 +19,16 @@
     "page": 13957,
     "fault": 14423,
     "fork": 101010,
-    "exec": 264151
+    "exec": 264151,
+    "open": 6736,
+    "file-read 8": 1054,
+    "file-read 256": 1158,
+    "file-read 4096": 7451,
+    "file-read 65536": 106952,
+    "file-write 8": 1135,
+    "file-write 256": 1213,
+    "file-write 4096": 8982,
+    "file-write 65536": 132075
   },
   "aarch64": {
     "syscall": 224,
@@ -41,6 +50,15 @@
     "page": 19907,
     "fault": 25338,
     "fork": 156250,
-    "exec": 492958
+    "exec": 492958,
+    "open": 7107,
+    "file-read 8": 1314,
+    "file-read 256": 1611,
+    "file-read 4096": 10652,
+    "file-read 65536": 153846,
+    "file-write 8": 1337,
+    "file-write 256": 1706,
+    "file-write 4096": 13132,
+    "file-write 65536": 192308
   }
 }
