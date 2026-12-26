@@ -19,6 +19,9 @@
 //! - `programs`: `execve` runs a file that was just written, and refuses files that are not whole
 //!   programs.
 //! - `storage`: writes of every size, at the end and past it, and to files that grow in turns.
+//! - `seek`: `lseek` in files, past their end and in directories.
+//! - `unlink`: removed files stay as long as they are open, and then leave nothing behind.
+//! - `dirs`: `mkdir` and `rmdir`.
 //! - `paths`: a path at the end of its page, and opens that fail, which leave nothing open.
 //! - `killed`: processes that are killed in the middle of using files leave none open.
 //! - `server`: the file system server refuses calls and messages that are not the kernel's.
@@ -31,12 +34,13 @@
 
 use core::fmt;
 use haisuli_rt::abi::errno::{
-    EACCES, EBADF, EEXIST, EFAULT, EFBIG, EINVAL, EISDIR, EMFILE, ENAMETOOLONG, ENFILE, ENOENT,
-    ENOEXEC, ENOTDIR, EPERM,
+    EACCES, EBADF, EBUSY, EEXIST, EFAULT, EFBIG, EINVAL, EISDIR, EMFILE, ENAMETOOLONG, ENFILE,
+    ENOENT, ENOEXEC, ENOSPC, ENOTDIR, ENOTEMPTY, EPERM, ESPIPE,
 };
 use haisuli_rt::abi::fcntl::{
-    AT_FDCWD, DIRENT_HEADER, DT_DIR, DT_REG, OPEN_MAX, O_ACCMODE, O_APPEND, O_CREAT, O_DIRECTORY,
-    O_EXCL, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY, PATH_MAX,
+    AT_FDCWD, AT_REMOVEDIR, DIRENT_HEADER, DT_DIR, DT_REG, OPEN_MAX, O_ACCMODE, O_APPEND, O_CREAT,
+    O_DIRECTORY, O_EXCL, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY, PATH_MAX, SEEK_CUR, SEEK_END,
+    SEEK_SET,
 };
 use haisuli_rt::abi::mman::{MAP_ANONYMOUS, MAP_PRIVATE, PROT_READ, PROT_WRITE};
 use haisuli_rt::abi::signal::SIGKILL;
@@ -56,6 +60,7 @@ struct Checks {
 
 impl Checks {
     /// Reports one check.
+    #[inline(never)]
     fn check(&mut self, ok: bool, what: fmt::Arguments<'_>) {
         println!("  {} {}", if ok { "ok  " } else { "FAIL" }, what);
         self.failed |= !ok;
@@ -63,8 +68,14 @@ impl Checks {
 
     /// Checks that a call returned `expected`.
     fn same<T: PartialEq + fmt::Debug>(&mut self, what: &str, got: T, expected: T) {
+        self.report(what, got == expected, &got, &expected);
+    }
+
+    /// The part of [`same`](Self::same) that is the same for every type: a program must be small.
+    #[inline(never)]
+    fn report(&mut self, what: &str, ok: bool, got: &dyn fmt::Debug, expected: &dyn fmt::Debug) {
         self.check(
-            got == expected,
+            ok,
             format_args!("{}: {:?}, expected {:?}", what, got, expected),
         );
     }
@@ -98,6 +109,9 @@ fn main(info: haisuli_rt::StartInfo) -> i32 {
         ("programs", None) => programs(&mut c),
         ("server", None) => server(&mut c),
         ("storage", None) => storage(&mut c),
+        ("seek", None) => seek(&mut c),
+        ("unlink", None) => unlink(&mut c),
+        ("dirs", None) => dirs(&mut c),
         ("paths", None) => paths(&mut c),
         ("killed", None) => killed(&mut c),
         ("append", Some(n)) if (1..=WRITERS_MAX).contains(&n) => append(&mut c, n),
@@ -755,6 +769,308 @@ fn storage(c: &mut Checks) -> Option<()> {
     }
     Some(())
 }
+
+// ---- seek ---------------------------------------------------------------------------------------
+
+/// `seek`: `lseek`, in files and directories.
+fn seek(c: &mut Checks) -> Option<()> {
+    const FILE: &str = "/fs_test.seek";
+    const TEXT: &[u8] = b"0123456789";
+    /// Past the end, and not where a page starts.
+    const FAR: usize = 100_001;
+    create(FILE, TEXT).ok()?;
+    let fd = c.need("open", sys::open(FILE, O_RDWR))?;
+    let mut byte = [0u8];
+    for (offset, whence, at) in [
+        (4, SEEK_SET, 4),
+        (2, SEEK_CUR, 7), // After the byte that was read.
+        (-3, SEEK_CUR, 5),
+        (-1, SEEK_END, 9),
+        (0, SEEK_SET, 0),
+    ] {
+        c.same("seek", sys::lseek(fd, offset, whence), Ok(at));
+        c.same("read there", sys::read(fd, &mut byte), Ok(1));
+        c.same("the byte", byte[0], TEXT[at as usize]);
+    }
+    c.same("the size", sys::lseek(fd, 0, SEEK_END), Ok(10));
+    c.same("read at the end", sys::read(fd, &mut byte), Ok(0));
+    for (what, offset, whence) in [
+        ("before the start", -1, SEEK_SET),
+        ("before the start, from the end", -11, SEEK_END),
+        ("too far", i64::MAX, SEEK_END),
+        ("from nowhere", 0, 3),
+    ] {
+        c.same(what, sys::lseek(fd, offset, whence), Err(Errno(EINVAL)));
+    }
+    c.same("nothing moved", sys::lseek(fd, 0, SEEK_CUR), Ok(10));
+
+    // Descriptors that share the description share the move.
+    let copy = c.need("dup", sys::dup(fd))?;
+    c.same("seek", sys::lseek(copy, 3, SEEK_SET), Ok(3));
+    c.same("where the other is", sys::lseek(fd, 0, SEEK_CUR), Ok(3));
+    sys::close(copy).ok()?;
+
+    // Overwrite, and leave a gap.
+    c.same("overwrite", sys::write(fd, b"xy"), Ok(2));
+    c.same(
+        "go on",
+        sys::lseek(fd, FAR as i64, SEEK_SET),
+        Ok(FAR as u64),
+    );
+    c.same("read there", sys::read(fd, &mut byte), Ok(0));
+    c.same("the size", sys::lseek(fd, 0, SEEK_END), Ok(10));
+    sys::lseek(fd, FAR as i64, SEEK_SET).ok()?;
+    c.same("write there", sys::write(fd, b"end"), Ok(3));
+    c.same("back", sys::lseek(fd, 0, SEEK_SET), Ok(0));
+    let mut all = [1u8; FAR + 4];
+    c.same("read it all", read_all(fd, &mut all), Ok(FAR + 3));
+    c.check(
+        all[..10] == *b"012xy56789"
+            && all[10..FAR].iter().all(|&b| b == 0)
+            && all[FAR..FAR + 3] == *b"end",
+        format_args!("the text, zeros, and the end"),
+    );
+    // Farther than any file goes.
+    let huge = i64::MAX;
+    c.same("seek", sys::lseek(fd, huge, SEEK_SET), Ok(huge as u64));
+    c.same("read there", sys::read(fd, &mut byte), Ok(0));
+    c.same("write there", sys::write(fd, b"x"), Err(Errno(EFBIG)));
+    sys::close(fd).ok()?;
+
+    // Appending ignores the offset.
+    let fd = c.need("append", sys::open(FILE, O_WRONLY | O_APPEND))?;
+    c.same("seek", sys::lseek(fd, 0, SEEK_SET), Ok(0));
+    c.same("write", sys::write(fd, b"!"), Ok(1));
+    c.same("at", sys::lseek(fd, 0, SEEK_CUR), Ok(FAR as u64 + 4));
+    sys::close(fd).ok()?;
+
+    // A directory starts again, and goes on where an entry says.
+    let dir = c.need("open /bin", sys::open("/bin", O_RDONLY | O_DIRECTORY))?;
+    let (mut first, mut second, mut again) = ([0u8; 32], [0u8; 32], [0u8; 32]);
+    let len = c.need("the first entry", sys::getdents(dir, &mut first))?;
+    let len2 = c.need("the second", sys::getdents(dir, &mut second))?;
+    c.same("start again", sys::lseek(dir, 0, SEEK_SET), Ok(0));
+    c.same("read", sys::getdents(dir, &mut again), Ok(len));
+    c.check(first == again, format_args!("the first entry again"));
+    let next = i64::from_ne_bytes(*first[8..].first_chunk()?);
+    sys::lseek(dir, 0, SEEK_SET).ok()?;
+    c.same("go on", sys::lseek(dir, next, SEEK_SET), Ok(next as u64));
+    again.fill(0);
+    c.same("read", sys::getdents(dir, &mut again), Ok(len2));
+    c.check(second == again, format_args!("the second entry again"));
+    let end = sys::lseek(dir, 0, SEEK_END);
+    c.same("the end of a directory", end, Err(Errno(EINVAL)));
+    sys::close(dir).ok()?;
+    let closed = sys::lseek(dir, 0, SEEK_SET);
+    c.same("a closed file", closed, Err(Errno(EBADF)));
+    let terminal = sys::lseek(0, 0, SEEK_CUR);
+    c.same("the terminal", terminal, Err(Errno(ESPIPE)));
+    sys::unlink(FILE).ok()
+}
+
+// ---- unlink -------------------------------------------------------------------------------------
+
+/// `unlink`: files go, at once if nobody uses them, or else when nobody does any more.
+fn unlink(c: &mut Checks) -> Option<()> {
+    const FILE: &str = "/etc/fs_test.unlink";
+    /// More files than there is room for, and more bytes, with [`PIECE`] in each.
+    const TIMES: usize = 150;
+    const PIECE: usize = 100_000;
+    let missing = Err(Errno(ENOENT));
+    c.same("a missing file", sys::unlink(FILE), missing);
+    create(FILE, b"old").ok()?;
+    c.same("unlink", sys::unlink(FILE), Ok(()));
+    c.same("open it", sys::open(FILE, O_RDONLY).map(drop), missing);
+    c.same("again", sys::unlink(FILE), missing);
+
+    // Open: it stays, without a name, and another file may take the name.
+    create(FILE, b"old").ok()?;
+    let old = c.need("open", sys::open(FILE, O_RDWR))?;
+    let also = c.need("open it again", sys::open(FILE, O_RDONLY))?;
+    c.same("unlink", sys::unlink(FILE), Ok(()));
+    let names = Names::read(c, "/etc", &mut [0; 1024])?;
+    c.same("names in /etc", names.count, 2);
+    create(FILE, b"new one").ok()?;
+    let mut text = [0u8; 16];
+    c.same("read the old one", read_all(old, &mut text), Ok(3));
+    c.check(text[..3] == *b"old", format_args!("it has its contents"));
+    c.same("write to it", sys::write(old, b"er"), Ok(2));
+    sys::close(old).ok()?;
+    c.same("read it once more", read_all(also, &mut text), Ok(5));
+    c.check(text[..5] == *b"older", format_args!("with what was added"));
+    c.check(
+        holds(FILE, b"new one"),
+        format_args!("the new one is its own"),
+    );
+    sys::close(also).ok()?;
+    c.check(holds(FILE, b"new one"), format_args!("and it stays"));
+    sys::unlink(FILE).ok()?;
+
+    // Nothing is left of them, whether they are closed before or after, or by the end of a process.
+    let piece = [7u8; PIECE];
+    let use_up = |unlink_first: bool, close: bool| {
+        let Ok(fd) = sys::open(FILE, O_WRONLY | O_CREAT | O_EXCL) else {
+            return false;
+        };
+        (!unlink_first || sys::unlink(FILE).is_ok())
+            && sys::write(fd, &piece) == Ok(PIECE)
+            && (!close || sys::close(fd).is_ok())
+            && (unlink_first || sys::unlink(FILE).is_ok())
+    };
+    let count = (0..TIMES).take_while(|_| use_up(false, true)).count();
+    c.same("write, close, unlink", count, TIMES);
+    let count = (0..TIMES).take_while(|_| use_up(true, true)).count();
+    c.same("unlink, write, close", count, TIMES);
+    let count = (0..TIMES)
+        .take_while(|_| in_child(|| i32::from(!use_up(true, false))) == Ok(success()))
+        .count();
+    c.same("unlink, write, exit", count, TIMES);
+
+    // What cannot be removed.
+    c.same("a directory", sys::unlink("/etc"), Err(Errno(EISDIR)));
+    c.same("the root", sys::unlink("/"), Err(Errno(EISDIR)));
+    c.same("nothing", sys::unlink(""), missing);
+    let slash = sys::unlink("/etc/motd/");
+    c.same("a file as a directory", slash, Err(Errno(ENOTDIR)));
+    let flags = sys::unlinkat(AT_FDCWD, MOTD, 1);
+    c.same("unknown flags", flags, Err(Errno(EINVAL)));
+    c.same(
+        "bad pointer",
+        raw_call(nr::UNLINKAT, [AT_FDCWD, 0, 0]),
+        -EFAULT,
+    );
+    let terminal = sys::unlinkat(0, "motd", 0);
+    c.same("in the terminal", terminal, Err(Errno(ENOTDIR)));
+    let etc = c.need("open /etc", sys::open("/etc", O_RDONLY))?;
+    create(FILE, b"x").ok()?;
+    let below = sys::unlinkat(etc, "fs_test.unlink", 0);
+    c.same("relative to a directory", below, Ok(()));
+    c.same("open it", sys::open(FILE, O_RDONLY).map(drop), missing);
+    sys::close(etc).ok()?;
+    c.same(
+        "motd is still there",
+        sys::open(MOTD, O_RDONLY).map(drop),
+        Ok(()),
+    );
+    Some(())
+}
+
+// ---- dirs ---------------------------------------------------------------------------------------
+
+/// `dirs`: directories come and go.
+fn dirs(c: &mut Checks) -> Option<()> {
+    const DIR: &str = "/fs_test.dir";
+    const SUB: &str = "/fs_test.dir/sub";
+    const FILE: &str = "/fs_test.dir/sub/file";
+    let missing = Err(Errno(ENOENT));
+    let exists = Err(Errno(EEXIST));
+    let not_empty = Err(Errno(ENOTEMPTY));
+    let not_a_directory = Err(Errno(ENOTDIR));
+    let mut buf = [0u8; 1024];
+
+    c.same("in a missing one", sys::mkdir(SUB), missing);
+    c.same("mkdir", sys::mkdir(DIR), Ok(()));
+    c.same("again", sys::mkdir(DIR), exists);
+    c.same("over a file", sys::mkdir(MOTD), exists);
+    c.same("in a file", sys::mkdir("/etc/motd/x"), not_a_directory);
+    c.same("the root", sys::mkdir("/"), exists);
+    c.same("nothing", sys::mkdir(""), missing);
+    c.same(
+        "dot in a missing one",
+        sys::mkdir("/fs_test.new/."),
+        missing,
+    );
+    let count = Names::read(c, DIR, &mut buf)?.count;
+    c.same("it is empty", count, 0);
+    c.same("mkdir in it", sys::mkdir("/fs_test.dir/sub/"), Ok(()));
+    c.need("create a file", create(FILE, b"text"))?;
+    let names = Names::read(c, DIR, &mut buf)?;
+    c.check(
+        names.count == 1 && names.text[0] == DT_DIR && names.text[1..].starts_with(b"sub\0"),
+        format_args!("it has one directory"),
+    );
+
+    c.same("rmdir what is not empty", sys::rmdir(SUB), not_empty);
+    c.same("a file", sys::rmdir(FILE), not_a_directory);
+    c.same("a missing one", sys::rmdir("/fs_test.none"), missing);
+    c.same("the root", sys::rmdir("/"), Err(Errno(EBUSY)));
+    c.same("dot", sys::rmdir("/fs_test.dir/."), Err(Errno(EINVAL)));
+    c.same("dot dot", sys::rmdir("/fs_test.dir/sub/.."), not_empty);
+    c.same("unlink the file", sys::unlink(FILE), Ok(()));
+    // Without its last entry, a directory is still there.
+    let count = Names::read(c, SUB, &mut buf)?.count;
+    c.same("it is empty", count, 0);
+
+    // An open one that is removed: nothing is in it, and nothing gets in, even if another one takes
+    // its name.
+    let old = c.need("open it", sys::open(SUB, O_RDONLY | O_DIRECTORY))?;
+    c.same("rmdir", sys::rmdir(SUB), Ok(()));
+    let into_old = O_WRONLY | O_CREAT;
+    for _ in 0..2 {
+        c.same(
+            "read the old one",
+            sys::getdents(old, &mut buf).map(drop),
+            missing,
+        );
+        let created = sys::openat(old, "file", into_old).map(drop);
+        c.same("create a file in it", created, missing);
+        c.same("mkdir in it", sys::mkdirat(old, "x"), missing);
+        let again = sys::mkdir(SUB);
+        c.check(
+            again == Ok(()) || again == exists,
+            format_args!("mkdir under its name: {:?}", again),
+        );
+    }
+    sys::close(old).ok()?;
+    let count = Names::read(c, SUB, &mut buf)?.count;
+    c.same("the new one is there", count, 0);
+
+    let dir = c.need("open the directory", sys::open(DIR, O_RDONLY))?;
+    c.same("mkdir relative to it", sys::mkdirat(dir, "other"), Ok(()));
+    let removed = sys::unlinkat(dir, "other", AT_REMOVEDIR);
+    c.same("rmdir relative to it", removed, Ok(()));
+    sys::close(dir).ok()?;
+    c.same("rmdir", sys::rmdir(SUB), Ok(()));
+    c.same("rmdir", sys::rmdir(DIR), Ok(()));
+    c.same("rmdir again", sys::rmdir(DIR), missing);
+
+    // More of them than there is room for: then there is none, and afterwards there is again.
+    let mut name = *b"/fs_test.dir00";
+    let mut each = |call: fn(&str) -> sys::Result<()>, most: usize| {
+        for i in 0..most {
+            let digits = name.last_chunk_mut::<2>()?;
+            *digits = [b'0' + (i / 10) as u8, b'0' + (i % 10) as u8];
+            if let Err(e) = call(core::str::from_utf8(&name).ok()?) {
+                return Some((i, Some(e)));
+            }
+        }
+        Some((most, None))
+    };
+    let (count, end) = each(sys::mkdir, 99)?;
+    c.same("mkdir until it is full", end, Some(Errno(ENOSPC)));
+    c.same("remove them", each(sys::rmdir, count)?, (count, None));
+    c.same(
+        "mkdir until it is full",
+        each(sys::mkdir, 99)?,
+        (count, end),
+    );
+    c.same("remove them", each(sys::rmdir, count)?, (count, None));
+    x86_calls(c);
+    Some(())
+}
+
+/// The calls that only x86_64 has.
+#[cfg(target_arch = "x86_64")]
+fn x86_calls(c: &mut Checks) {
+    let path = c"/fs_test.x86".as_ptr().addr() as u64;
+    c.same("mkdir", raw_call(nr::MKDIR, [path, 0, 0]), 0);
+    c.same("unlink", raw_call(nr::UNLINK, [path, 0, 0]), -EISDIR);
+    c.same("rmdir", raw_call(nr::RMDIR, [path, 0, 0]), 0);
+    c.same("rmdir again", raw_call(nr::RMDIR, [path, 0, 0]), -ENOENT);
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn x86_calls(_: &mut Checks) {}
 
 // ---- killed -------------------------------------------------------------------------------------
 

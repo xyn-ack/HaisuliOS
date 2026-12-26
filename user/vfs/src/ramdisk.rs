@@ -64,6 +64,9 @@ pub(crate) fn unpack(fs: &mut impl FileSystem) -> usize {
         if fs.kind(&path).is_some_and(|k| k != Kind::Dir) || path.is_root() {
             continue;
         }
+        if !make_directory(fs, &path.parent()) {
+            continue;
+        }
         let copied = fs.open(&path, kind).and_then(|node| {
             let mut done = 0;
             while done < size {
@@ -80,6 +83,15 @@ pub(crate) fn unpack(fs: &mut impl FileSystem) -> usize {
         files += usize::from(kind == Kind::File && copied.is_ok());
     }
     files
+}
+
+/// Makes sure that `path` is a directory, and so are all the ones it is in: an archive need not
+/// list them. Returns whether it is.
+fn make_directory(fs: &mut impl FileSystem, path: &Path) -> bool {
+    match fs.kind(path) {
+        Some(kind) => kind == Kind::Dir,
+        None => make_directory(fs, &path.parent()) && fs.open(path, Kind::Dir).is_ok(),
+    }
 }
 
 /// The index of the boot module that is not a program.

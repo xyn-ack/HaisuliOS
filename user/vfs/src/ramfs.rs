@@ -3,9 +3,10 @@
 //! The RAM file system.
 //!
 //! A table of nodes, files and directories named by their full normalised paths, whose contents
-//! live in pages of a pool. A path is also a directory when some node lies below it, as in a tar
-//! archive, so a directory needs no node of its own until it is opened. A file can be created in
-//! any directory; there is no way to remove one yet.
+//! live in pages of a pool. Whoever adds a node sees to it that the directory it is in has one.
+//!
+//! A node that is removed loses its name at once, but it stays, with its contents, until nobody has
+//! it open any more ([`FileSystem::release`]).
 //!
 //! The pool is memory that the server touches when it starts ([`RamFs::init`]): then no write to a
 //! file needs memory from the machine later, and a full file system is an error (`ENOSPC`), not
@@ -30,6 +31,8 @@ static ZEROS: [u8; PAGE] = [0; PAGE];
 #[derive(Clone, Copy)]
 struct Inode {
     used: bool,
+    /// Whether it has a name: `path` still leads to it.
+    linked: bool,
     kind: Kind,
     path: Path,
     /// Bytes in the file.
@@ -44,6 +47,7 @@ impl Inode {
     /// All zeros, like the rest of [`RamFs::EMPTY`]: so that is no part of the program's file.
     const FREE: Inode = Inode {
         used: false,
+        linked: false,
         kind: Kind::File,
         path: Path::ROOT,
         size: 0,
@@ -98,7 +102,7 @@ impl RamFs {
     fn find(&self, path: &Path) -> Option<Node> {
         self.nodes
             .iter()
-            .position(|n| n.used && n.path.as_bytes() == path.as_bytes())
+            .position(|n| n.linked && n.path.as_bytes() == path.as_bytes())
     }
 
     /// Makes a new node.
@@ -107,6 +111,7 @@ impl RamFs {
         let i = free.ok_or(-ENOSPC)?;
         self.nodes[i] = Inode {
             used: true,
+            linked: true,
             kind,
             path: *path,
             ..Inode::FREE
@@ -143,35 +148,32 @@ impl RamFs {
         }
         (first * PAGE + offset % PAGE, end.min(len))
     }
-
-    /// Whether directory `dir` has an entry `name` because of a node before `pos` (so that it lists
-    /// each entry once).
-    fn listed_before(&self, dir: &Path, name: &[u8], pos: usize) -> bool {
-        self.nodes[..pos]
-            .iter()
-            .filter(|n| n.used)
-            .any(|n| n.path.child_of(dir).is_some_and(|(c, _)| c == name))
-    }
 }
 
 impl FileSystem for RamFs {
     fn kind(&self, path: &Path) -> Option<Kind> {
-        if path.is_root() {
-            return Some(Kind::Dir);
-        }
-        if let Some(i) = self.find(path) {
-            return Some(self.nodes[i].kind);
-        }
-        self.nodes
-            .iter()
-            .any(|n| n.used && n.path.child_of(path).is_some())
-            .then_some(Kind::Dir)
+        self.find(path).map(|node| self.nodes[node].kind)
     }
 
     fn open(&mut self, path: &Path, kind: Kind) -> Result<Node, i64> {
         match self.find(path) {
             Some(node) => Ok(node),
             None => self.add(path, kind),
+        }
+    }
+
+    fn unlink(&mut self, node: Node) {
+        self.nodes[node].linked = false;
+    }
+
+    fn linked(&self, node: Node) -> bool {
+        self.nodes[node].linked
+    }
+
+    fn release(&mut self, node: Node) {
+        if !self.nodes[node].linked {
+            self.truncate(node);
+            self.nodes[node] = Inode::FREE;
         }
     }
 
@@ -244,13 +246,10 @@ impl FileSystem for RamFs {
         let dir = &self.nodes[dir].path;
         (from..MAX_NODES).find_map(|pos| {
             let n = &self.nodes[pos];
-            let (name, deeper) = n.used.then(|| n.path.child_of(dir))??;
-            if self.listed_before(dir, name, pos) {
-                return None;
-            }
+            let name = n.linked.then(|| n.path.name_in(dir))??;
             Some(Entry {
                 name,
-                kind: if deeper { Kind::Dir } else { n.kind },
+                kind: n.kind,
                 next: pos + 1,
             })
         })

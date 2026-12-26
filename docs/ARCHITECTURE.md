@@ -497,16 +497,16 @@ kernel from running user pages).
 
 ## Syscall ABI
 
-The architecture's Linux convention: on x86_64 the `syscall` instruction, with the number in
-`rax`, the arguments in `rdi rsi rdx r10 r8 r9` and the result in `rax`; on arm64 `svc #0`, with
-the number in `x8`, the arguments in `x0` to `x5` and the result in `x0`. A negative result is an
-errno. File, memory and thread calls use **the architecture's Linux numbers**, which differ: x86_64
-has its own table, arm64 the generic one, which lacks `open` and `dup2` (only `openat` and
-`dup3`). The runtime makes the calls that both have; x86_64 keeps `open` and `dup2` for a libc.
-The HaisuliOS-native calls (0x1000 and up) are the same everywhere. All numbers and constants
+The architecture's Linux convention: on x86_64 the `syscall` instruction, with the number in `rax`,
+the arguments in `rdi rsi rdx r10 r8 r9` and the result in `rax`; on arm64 `svc #0`, with the number
+in `x8`, the arguments in `x0` to `x5` and the result in `x0`. A negative result is an errno. File,
+memory and thread calls use **the architecture's Linux numbers**, which differ: x86_64 has its own
+table, arm64 the generic one, which lacks `open` and `dup2` (only `openat` and `dup3`). The runtime
+makes the calls that both have; x86_64 keeps `open`, `dup2`, `mkdir`, `rmdir` and `unlink` for a
+libc. The HaisuliOS-native calls (0x1000 and up) are the same everywhere. All numbers and constants
 live in `abi/src/lib.rs`. There are no process calls: `fork`, `exit`, `wait4`, `getpid`, `kill`,
-`sigaction` and the rest are requests to the process server (see *Processes*). The memory calls
-are system calls, which the kernel forwards to the memory server (see *Memory*).
+`sigaction` and the rest are requests to the process server (see *Processes*). The memory calls are
+system calls, which the kernel forwards to the memory server (see *Memory*).
 
 | x86_64 | arm64  | Call                              | Notes                                                   |
 |--------|--------|-----------------------------------|---------------------------------------------------------|
@@ -514,6 +514,10 @@ are system calls, which the kernel forwards to the memory server (see *Memory*).
 | 1      | 64     | `write(fd,buf,len)`               | a file, or the terminal                                 |
 | 2      |        | `open(path,flags,mode)`           | x86_64 only: `openat(AT_FDCWD, ...)`                    |
 | 257    | 56     | `openat(dirfd,path,flags,mode)`   | `O_CREAT`/`EXCL`/`TRUNC`/`APPEND`/`DIRECTORY`; no modes; a relative path starts at `dirfd`, or at the root (`AT_FDCWD`: there is no current directory) |
+| 8      | 62     | `lseek(fd,offset,whence)`         | also past the end (the gap reads as zeros), and to a directory entry's `d_off` |
+| 258    | 34     | `mkdirat(dirfd,path,mode)`        | `mode` is ignored                                       |
+| 263    | 35     | `unlinkat(dirfd,path,flags)`      | `AT_REMOVEDIR` for an empty directory                   |
+| 83, 84, 87 |    | `mkdir`, `rmdir`, `unlink`        | x86_64 only: the same with `AT_FDCWD`                   |
 | 3      | 57     | `close(fd)`                       |                                                         |
 | 9      | 222    | `mmap(addr,len,prot,flags,fd,off)`| the memory server's; private anonymous memory only, also `MAP_FIXED`; never W+X |
 | 10     | 226    | `mprotect(addr,len,prot)`         | the memory server's; never W+X                          |
@@ -716,8 +720,9 @@ Files live in a user-space server, the **file system server** (`user/vfs`): a sm
 system, filled at boot from the boot ramdisk and writable from then on, like Linux's initramfs: up
 to 64 files and directories, of up to 128 KiB each. Paths are normalised (`//`, `.` and `..`), and
 there is no current directory, so a relative path starts at the root. Files can be created (in an
-existing directory), written, appended to and truncated; there is no `unlink`, `mkdir` or `lseek`
-yet.
+existing directory), written, appended to, truncated and removed, and directories made and removed;
+there are no permissions, links or `rename` yet. A file that is removed while it is open loses its
+name at once, and its contents when nobody has it open any more, as POSIX says.
 
 File descriptors follow POSIX. They still belong to the kernel's tasks (see
 [TODO.md](../TODO.md)): each task has 16, which refer to *open file descriptions* (a file, an
@@ -726,15 +731,15 @@ offset and an access mode), of which there are at most 64 in the whole system. `
 `cmd > f 2>&1` write the output and the errors one after the other. Every boot task starts with
 descriptors 0, 1 and 2 on the terminal.
 
-**Who has what.** The server has the descriptions: which file, which offset, which mode. The
-kernel knows a description only by its *handle*, a number below 64, and counts who refers to it
-(`kernel/files.rs`): descriptors, and system calls under way. It forwards `openat`, `read`,
-`write` and `getdents64` to the server as IPC calls that the thread makes (`abi::vfs`, marked
-`FORWARDED`; the server refuses any other call). Operation, handle and `O_*` flags share the call's
-first word, so the call's buffer is exactly the program's, and `ipc_read` and `ipc_write` copy
-straight between it and the pages of the file; a path or a write of up to 64 bytes comes with the
-message. The server can only read the buffer of a `write`, and only write that of a `read`.
-`close`, `dup` and `fcntl` never leave the kernel.
+**Who has what.** The server has the descriptions: which file, which offset, which mode. The kernel
+knows a description only by its *handle*, a number below 64, and counts who refers to it
+(`kernel/files.rs`): descriptors, and system calls under way. It forwards `openat`, `read`, `write`,
+`getdents64`, `lseek`, `mkdirat` and `unlinkat` to the server as IPC calls that the thread makes
+(`abi::vfs`, marked `FORWARDED`; the server refuses any other call). Operation, handle and `O_*`
+flags share the call's first word, so the call's buffer is exactly the program's, and `ipc_read` and
+`ipc_write` copy straight between it and the pages of the file; a path or a write of up to 64 bytes
+comes with the message. The server can only read the buffer of a `write`, and only write that of a
+`read`. `close`, `dup` and `fcntl` never leave the kernel.
 
 **No file stays open by accident.** The kernel picks the handle before it asks the server to open
 a file, so there is never one that only the server knows of. A thread notes the handles that its

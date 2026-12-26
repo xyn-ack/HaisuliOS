@@ -103,7 +103,7 @@ Known limitations (see the README) that are worth fixing on the way:
 - A system server's state across a restart: the console server loses its line and, while a
   foreground job runs, the terminal's foreground group (until the shell prompts again).
 - `execve`: close-on-exec, `#!` scripts.
-- The file system: `unlink`, `mkdir`, `lseek`, file permissions.
+- The file system: `rename`, `stat`, links, file permissions; `rm` and `mkdir` programs in `/bin`.
 - The shell: double quotes, `;` and pipes.
 - Memory: another frame allocator (a buddy allocator, for contiguous runs of frames) behind the
   memory server's `FrameAllocator`; the boot modules' memory back to the memory server once they

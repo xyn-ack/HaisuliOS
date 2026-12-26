@@ -17,6 +17,8 @@ roadmap are in [TODO.md](TODO.md).
 - `user/vfs`: a file system server, a boot module after the process server. It unpacks the ramdisk
   into its own memory and has every file (`abi::vfs`). The kernel panics if it ends. `module_info`
   and `module_read` are now for any privileged task.
+- `lseek`, `mkdirat` and `unlinkat` (also with `AT_REMOVEDIR`), and x86_64's `mkdir`, `rmdir` and
+  `unlink`. A file that is removed while it is open stays until it is closed.
 - `ipc_reply_recv`: `ipc_reply` and `ipc_recv` in one system call, which every server's loop uses.
 - `vm_copy` (0x102D), for the memory server: copies the memory of a range of one address space into
   another.

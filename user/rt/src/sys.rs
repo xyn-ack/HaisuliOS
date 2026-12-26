@@ -17,7 +17,7 @@
 
 use crate::abi::device::{DeviceInfo, DEVICE_INFO_LEN};
 use crate::abi::errno::{EINTR, EINVAL};
-use crate::abi::fcntl::{AT_FDCWD, F_DUPFD, F_GETFD, PATH_MAX};
+use crate::abi::fcntl::{AT_FDCWD, AT_REMOVEDIR, F_DUPFD, F_GETFD, PATH_MAX};
 use crate::abi::mman::{MAP_ANONYMOUS, VM_SPARES};
 use crate::abi::proc::*;
 use crate::abi::signal::{SA_RESTORER, SIG_DFL, SIG_IGN};
@@ -80,6 +80,22 @@ enum Sys<'a> {
     DupFrom {
         fd: u64,
         min: u64,
+    },
+    Lseek {
+        fd: u64,
+        offset: i64,
+        whence: u64,
+    },
+    /// `path` ends with a NUL.
+    MkdirAt {
+        dirfd: u64,
+        path: &'a [u8],
+    },
+    /// `path` ends with a NUL.
+    UnlinkAt {
+        dirfd: u64,
+        path: &'a [u8],
+        flags: u64,
     },
     /// `fcntl(fd, F_GETFD)`.
     GetFd(u64),
@@ -288,6 +304,9 @@ fn invoke(call: Sys<'_>) -> i64 {
         Sys::Close(fd) => (nr::CLOSE, [fd, 0, 0, 0, 0, 0]),
         Sys::Dup(fd) => (nr::DUP, [fd, 0, 0, 0, 0, 0]),
         Sys::Dup3 { fd, newfd } => (nr::DUP3, [fd, newfd, 0, 0, 0, 0]),
+        Sys::Lseek { fd, offset, whence } => (nr::LSEEK, [fd, offset as u64, whence, 0, 0, 0]),
+        Sys::MkdirAt { dirfd, path } => (nr::MKDIRAT, [dirfd, ro(path).0, 0, 0, 0, 0]),
+        Sys::UnlinkAt { dirfd, path, flags } => (nr::UNLINKAT, [dirfd, ro(path).0, flags, 0, 0, 0]),
         Sys::DupFrom { fd, min } => (nr::FCNTL, [fd, F_DUPFD, min, 0, 0, 0]),
         Sys::GetFd(fd) => (nr::FCNTL, [fd, F_GETFD, 0, 0, 0, 0]),
         Sys::GetDents { fd, buf } => {
@@ -526,17 +545,49 @@ pub fn open(path: &str, flags: u64) -> Result<u64> {
 /// Opens the file at `path` with `O_*` flags, and returns its file descriptor; a relative
 /// `path` starts at directory `dirfd` ([`AT_FDCWD`]: the root).
 pub fn openat(dirfd: u64, path: &str, flags: u64) -> Result<u64> {
-    // The kernel wants a NUL-terminated path.
+    with_nul(path, |path| invoke(Sys::OpenAt { dirfd, path, flags }))
+}
+
+/// Makes `call` with `path` as the kernel wants it: NUL-terminated.
+fn with_nul(path: &str, call: impl FnOnce(&[u8]) -> i64) -> Result<u64> {
     let mut buf = [0u8; 2 * PATH_MAX + 1];
     if path.len() >= buf.len() || path.as_bytes().contains(&0) {
         return Err(Errno(crate::abi::errno::ENAMETOOLONG));
     }
     buf[..path.len()].copy_from_slice(path.as_bytes());
-    check(invoke(Sys::OpenAt {
-        dirfd,
-        path: &buf[..=path.len()],
-        flags,
-    }))
+    check(call(&buf[..=path.len()]))
+}
+
+/// Moves the offset of `fd` to `offset` from the start of the file, from where it is, or from the
+/// end (`whence`: [`SEEK_*`](crate::abi::fcntl)), and returns it.
+pub fn lseek(fd: u64, offset: i64, whence: u64) -> Result<u64> {
+    check(invoke(Sys::Lseek { fd, offset, whence }))
+}
+
+/// Creates the directory `path`.
+pub fn mkdir(path: &str) -> Result<()> {
+    mkdirat(AT_FDCWD, path)
+}
+
+/// Creates the directory `path`, which starts at directory `dirfd` if it is relative.
+pub fn mkdirat(dirfd: u64, path: &str) -> Result<()> {
+    with_nul(path, |path| invoke(Sys::MkdirAt { dirfd, path })).map(drop)
+}
+
+/// Removes the file `path`; it stays as long as it is open.
+pub fn unlink(path: &str) -> Result<()> {
+    unlinkat(AT_FDCWD, path, 0)
+}
+
+/// Removes the directory `path`, which must be empty.
+pub fn rmdir(path: &str) -> Result<()> {
+    unlinkat(AT_FDCWD, path, AT_REMOVEDIR)
+}
+
+/// Removes the file `path`, or the empty directory if `flags` is [`AT_REMOVEDIR`]; it starts at
+/// directory `dirfd` if it is relative.
+pub fn unlinkat(dirfd: u64, path: &str, flags: u64) -> Result<()> {
+    with_nul(path, |path| invoke(Sys::UnlinkAt { dirfd, path, flags })).map(drop)
 }
 
 /// Closes file descriptor `fd`.

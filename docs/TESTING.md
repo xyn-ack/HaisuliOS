@@ -75,10 +75,11 @@ numbers and flags, as a libc would, and what is meant to fault does so in a chil
 case checks.
 
 `/bin/fs_test` does the same for files and descriptors (`test_fs.py`): `fs_test CASE [N]` runs one
-case (`modes`, `offsets`, `buffers`, `limits`, `release`, `list`, `programs`, `append N`, `storage`,
-`paths`, `killed`, `server`). Most cases check what programs may rely on, whoever implements it.
-`killed` and `server` are about the file system server (`test_vfs.py`): what is left of processes
-that are killed in the middle of a call, and that it answers to the kernel alone.
+case (`modes`, `offsets`, `buffers`, `limits`, `release`, `list`, `programs`, `append N`, `seek`,
+`unlink`, `dirs`, `storage`, `paths`, `killed`, `server`). Most cases check what programs may rely
+on, whoever implements it. `killed` and `server` are about the file system server (`test_vfs.py`):
+what is left of processes that are killed in the middle of a call, and that it answers to the kernel
+alone.
 
 ## The benchmark
 
@@ -122,7 +123,8 @@ test/test_probe.py        /bin/probe_test: SA_RESTART, faults, task_exit, back-t
                           openat/dup3 (and x86_64's open/dup2), device descriptions and
                           grants, the monotonic clock, what execve keeps, 1000 execs in a row
 test/test_fs.py           /bin/fs_test: open's flags, shared offsets, bad buffers, limits, files of
-                          processes that end, directories in pieces, appends at the same time
+                          processes that end, directories in pieces, appends at the same time,
+                          lseek, files removed while they are open, mkdir and rmdir
 test/test_vfs.py          the file system server: its start, writes of every size, processes killed
                           in the middle of a call, calls that are not the kernel's
 test/test_process.py      signals, process groups/sessions, waitpid semantics; jobs signalled

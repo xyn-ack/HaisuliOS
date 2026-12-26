@@ -26,14 +26,18 @@
 
 use core::fmt::Write;
 use haisuli_rt::abi::errno::{
-    EBADF, EEXIST, EFAULT, EINVAL, EISDIR, ENAMETOOLONG, ENOENT, ENOSYS, ENOTDIR, EPERM,
+    EBADF, EBUSY, EEXIST, EFAULT, EINVAL, EISDIR, ENAMETOOLONG, ENOENT, ENOSYS, ENOTDIR, ENOTEMPTY,
+    EPERM,
 };
 use haisuli_rt::abi::fcntl::{
-    DIRENT_HEADER, DT_DIR, DT_REG, O_ACCMODE, O_APPEND, O_CREAT, O_DIRECTORY, O_EXCL, O_RDONLY,
-    O_RDWR, O_TRUNC, O_WRONLY, PATH_MAX,
+    AT_REMOVEDIR, DIRENT_HEADER, DT_DIR, DT_REG, O_ACCMODE, O_APPEND, O_CREAT, O_DIRECTORY, O_EXCL,
+    O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY, PATH_MAX, SEEK_CUR, SEEK_END, SEEK_SET,
 };
 use haisuli_rt::abi::message::FORWARDED;
-use haisuli_rt::abi::vfs::{Request, MAX_OPEN, NO_HANDLE, OP_GETDENTS, OP_OPEN, OP_READ, OP_WRITE};
+use haisuli_rt::abi::vfs::{
+    Request, MAX_OPEN, NO_HANDLE, OP_GETDENTS, OP_MKDIR, OP_OPEN, OP_READ, OP_SEEK, OP_UNLINK,
+    OP_WRITE,
+};
 use haisuli_rt::abi::{svc, KMSG_FILES_CLOSED, PID_KERNEL};
 use haisuli_rt::io::{BufWriter, Sink};
 use haisuli_rt::sys::{self, Message};
@@ -48,6 +52,10 @@ haisuli_rt::entry!(main);
 
 /// Bytes of directory entries that one call returns at most.
 const LISTING: usize = 2048;
+
+/// Room for a path as a program passes it: normalised, it may be shorter.
+type PathBuffer = [u8; 2 * PATH_MAX];
+const PATH_BUFFER: PathBuffer = [0; 2 * PATH_MAX];
 
 /// What a path names.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -73,7 +81,14 @@ pub(crate) trait FileSystem {
     fn kind(&self, path: &Path) -> Option<Kind>;
     /// The node of `path`, which is of kind `kind`; it is made if there is none.
     fn open(&mut self, path: &Path, kind: Kind) -> Result<Node, i64>;
-    /// The path of `node`, if it is a directory.
+    /// Takes the name of `node` away: no path leads to it any more. What it holds stays until
+    /// [`release`](Self::release).
+    fn unlink(&mut self, node: Node);
+    /// Whether `node` still has its name.
+    fn linked(&self, node: Node) -> bool;
+    /// Nobody has `node` open any more: frees it if it has no name either.
+    fn release(&mut self, node: Node);
+    /// The path of `node`, if it is a directory (which it had, if it is not linked any more).
     fn directory(&self, node: Node) -> Option<&Path>;
     /// Bytes in the file `node`.
     fn size(&self, node: Node) -> usize;
@@ -166,6 +181,9 @@ impl Server {
             OP_OPEN => self.open(m, &request).map(|()| 0),
             OP_READ => self.file(request.handle).and_then(|i| self.read(m, i)),
             OP_WRITE => self.file(request.handle).and_then(|i| self.write(m, i)),
+            OP_SEEK => self.file(request.handle).and_then(|i| self.seek(m, i)),
+            OP_MKDIR => self.mkdir(m, &request).map(|()| 0),
+            OP_UNLINK => self.unlink(m, &request).map(|()| 0),
             OP_GETDENTS => self.file(request.handle).and_then(|i| self.getdents(m, i)),
             _ => Err(-ENOSYS),
         };
@@ -174,11 +192,124 @@ impl Server {
 
     /// Closes the open files among `handles` (a bit each).
     fn close(&mut self, handles: u64) {
-        for (i, open) in self.open.iter_mut().enumerate() {
-            if handles & 1 << i != 0 {
-                *open = Open::FREE;
+        for i in (0..MAX_OPEN).filter(|i| handles & 1 << i != 0) {
+            let open = core::mem::replace(&mut self.open[i], Open::FREE);
+            if open.used && !self.is_open(open.node) {
+                self.fs.release(open.node);
             }
         }
+    }
+
+    /// Whether some handle refers to `node`.
+    fn is_open(&self, node: Node) -> bool {
+        self.open.iter().any(|open| open.used && open.node == node)
+    }
+
+    /// The path in the call buffer as `raw` (which it fills), normalised.
+    ///
+    /// A relative path starts at the request's directory (`-ENOTDIR` if it is none, `-ENOENT` if it
+    /// was removed), or at the root for [`NO_HANDLE`].
+    fn path<'b>(
+        &self,
+        m: &Message,
+        request: &Request,
+        buf: &'b mut PathBuffer,
+    ) -> Result<(Path, &'b [u8]), i64> {
+        let raw = buf.get_mut(..m.b as usize).ok_or(-ENAMETOOLONG)?;
+        copy_in(m, 0, raw)?;
+        if raw.contains(&0) {
+            return Err(-EINVAL);
+        }
+        let base = match request.dir {
+            NO_HANDLE => &Path::ROOT,
+            _ if raw.starts_with(b"/") => &Path::ROOT,
+            dir => {
+                let node = self.open[self.file(dir)?].node;
+                let path = self.fs.directory(node).ok_or(-ENOTDIR)?;
+                if !self.fs.linked(node) {
+                    return Err(-ENOENT);
+                }
+                path
+            }
+        };
+        Ok((Path::parse(base, raw)?, raw))
+    }
+
+    /// Makes `path`, which names nothing yet: its parent must be a directory.
+    fn create(&mut self, path: &Path, kind: Kind) -> Result<Node, i64> {
+        match self.fs.kind(&path.parent()) {
+            Some(Kind::Dir) => self.fs.open(path, kind),
+            Some(Kind::File) => Err(-ENOTDIR),
+            None => Err(-ENOENT),
+        }
+    }
+
+    /// `OP_MKDIR`: creates the directory whose path is in the call buffer.
+    fn mkdir(&mut self, m: &Message, request: &Request) -> Result<(), i64> {
+        let mut buf = PATH_BUFFER;
+        let (path, raw) = self.path(m, request, &mut buf)?;
+        if self.fs.kind(&path).is_some() && !raw.is_empty() {
+            return Err(-EEXIST);
+        }
+        // `new/.` is something in a directory that does not exist.
+        if matches!(last_component(raw), None | Some(b"." | b"..")) {
+            return Err(-ENOENT);
+        }
+        self.create(&path, Kind::Dir).map(drop)
+    }
+
+    /// `OP_UNLINK`: removes the file whose path is in the call buffer, or, with the flag
+    /// `AT_REMOVEDIR`, the empty directory.
+    fn unlink(&mut self, m: &Message, request: &Request) -> Result<(), i64> {
+        let directory = match request.flags {
+            0 => false,
+            AT_REMOVEDIR => true,
+            _ => return Err(-EINVAL),
+        };
+        let mut buf = PATH_BUFFER;
+        let (path, raw) = self.path(m, request, &mut buf)?;
+        if raw.is_empty() {
+            return Err(-ENOENT);
+        }
+        let kind = self.fs.kind(&path).ok_or(-ENOENT)?;
+        match (kind, directory) {
+            (Kind::Dir, false) => return Err(-EISDIR),
+            (Kind::File, true) => return Err(-ENOTDIR),
+            (Kind::File, false) if raw.ends_with(b"/") => return Err(-ENOTDIR),
+            (Kind::File, false) => {}
+            (Kind::Dir, true) => match last_component(raw) {
+                _ if path.is_root() => return Err(-EBUSY),
+                Some(b".") => return Err(-EINVAL),
+                Some(b"..") => return Err(-ENOTEMPTY),
+                _ => {}
+            },
+        }
+        let node = self.fs.open(&path, kind)?;
+        if directory && self.fs.entry(node, 0).is_some() {
+            return Err(-ENOTEMPTY);
+        }
+        self.fs.unlink(node);
+        if !self.is_open(node) {
+            self.fs.release(node);
+        }
+        Ok(())
+    }
+
+    /// `OP_SEEK`: moves the offset of open file `i`; returns it.
+    ///
+    /// In a directory it is the position of an entry, from its start or from the current one.
+    fn seek(&mut self, m: &Message, i: usize) -> Result<usize, i64> {
+        let [offset, whence, ..] = m.data;
+        let open = &mut self.open[i];
+        let from = match whence {
+            SEEK_SET => 0,
+            SEEK_CUR => open.offset,
+            SEEK_END if self.fs.directory(open.node).is_none() => self.fs.size(open.node),
+            _ => return Err(-EINVAL),
+        };
+        let to = (from as i64).checked_add(offset as i64);
+        open.offset = to.and_then(|to| to.try_into().ok()).ok_or(-EINVAL)?;
+        Ok(open.offset)
     }
 
     /// The open file that `handle` names.
@@ -192,9 +323,6 @@ impl Server {
 
     /// `OP_OPEN`: opens the path in the call buffer with `O_*` flags, under the request's handle.
     ///
-    /// A relative path starts at the request's directory (`-ENOTDIR` if it is none), or at the
-    /// root for [`NO_HANDLE`].
-    ///
     /// As in POSIX: `O_CREAT` creates a missing file in an existing directory, `O_EXCL` fails if it
     /// exists, `O_TRUNC` empties it, `O_APPEND` makes every write go to its end and `O_DIRECTORY`
     /// insists on a directory. A directory can only be opened for reading (with `getdents64`).
@@ -206,21 +334,8 @@ impl Server {
             O_RDWR => (true, true),
             _ => return Err(-EINVAL),
         };
-        let mut buf = [0u8; 2 * PATH_MAX];
-        let raw = buf.get_mut(..m.b as usize).ok_or(-ENAMETOOLONG)?;
-        copy_in(m, 0, raw)?;
-        if raw.contains(&0) {
-            return Err(-EINVAL);
-        }
-        let base = match request.dir {
-            NO_HANDLE => &Path::ROOT,
-            _ if raw.starts_with(b"/") => &Path::ROOT,
-            dir => {
-                let node = self.open[self.file(dir)?].node;
-                self.fs.directory(node).ok_or(-ENOTDIR)?
-            }
-        };
-        let path = Path::parse(base, raw)?;
+        let mut buf = PATH_BUFFER;
+        let (path, _) = self.path(m, request, &mut buf)?;
         let handle = request.handle as usize;
         if handle >= MAX_OPEN {
             return Err(-EBADF);
@@ -246,11 +361,7 @@ impl Server {
                 node
             }
             None if flags & O_CREAT == 0 => return Err(-ENOENT),
-            None => match self.fs.kind(&path.parent()) {
-                Some(Kind::Dir) => self.fs.open(&path, Kind::File)?,
-                Some(Kind::File) => return Err(-ENOTDIR),
-                None => return Err(-ENOENT),
-            },
+            None => self.create(&path, Kind::File)?,
         };
         self.open[handle] = Open {
             used: true,
@@ -331,6 +442,9 @@ impl Server {
         if self.fs.directory(open.node).is_none() {
             return Err(-ENOTDIR);
         }
+        if !self.fs.linked(open.node) {
+            return Err(-ENOENT);
+        }
         let mut buf = [0u8; LISTING];
         let room = LISTING.min(m.b as usize);
         let mut used = 0;
@@ -362,6 +476,11 @@ impl Server {
         open.offset = offset;
         Ok(used)
     }
+}
+
+/// The last component of a path as a program passed it, if it has one.
+fn last_component(raw: &[u8]) -> Option<&[u8]> {
+    raw.rsplit(|&b| b == b'/').find(|name| !name.is_empty())
 }
 
 /// Copies the call buffer of `m` from `offset` on into `to`, all of which it must fill: from the

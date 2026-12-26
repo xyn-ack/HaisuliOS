@@ -45,9 +45,10 @@ macro_rules! per_arch {
 ///
 /// The calls that Linux has too take its numbers, which differ between architectures: x86_64 has
 /// its own table, arm64 the generic one. Some x86_64 calls do not exist on arm64 at all: there,
-/// [`OPENAT`](nr::OPENAT) replaces `open` and [`DUP3`](nr::DUP3) replaces `dup2`, which
-/// HaisuliOS has on x86_64 only (so that a libc for x86_64 finds them). The HaisuliOS-native
-/// calls, from 0x1000 on, are the same everywhere.
+/// [`OPENAT`](nr::OPENAT) replaces `open`, [`DUP3`](nr::DUP3) `dup2`, [`MKDIRAT`](nr::MKDIRAT)
+/// `mkdir`, and [`UNLINKAT`](nr::UNLINKAT) `unlink` and `rmdir`, which HaisuliOS has on x86_64 only
+/// (so that a libc for x86_64 finds them). The HaisuliOS-native calls, from 0x1000 on, are the same
+/// everywhere.
 pub mod nr {
     // Files and memory, with Linux numbers.
 
@@ -109,6 +110,30 @@ pub mod nr {
     ///
     /// Returns the number of bytes filled, 0 at the end of the directory.
     pub const GETDENTS64: u64 = per_arch!("x86_64" => 217, "aarch64" => 61);
+    /// `(fd, offset, whence)`: moves the offset of a file, and returns it; `whence` is one of the
+    /// [`SEEK_*`](super::fcntl) values.
+    ///
+    /// It may lie past the end of the file: a write there fills the gap with zeros. A directory
+    /// takes the offsets that its entries carry (`d_off`), and 0. `-ESPIPE` for the terminal.
+    pub const LSEEK: u64 = per_arch!("x86_64" => 8, "aarch64" => 62);
+    /// `(dirfd, path, mode)`: creates a directory; `dirfd` and `path` are as for [`OPENAT`], and
+    /// `mode` is ignored (there are no permissions).
+    pub const MKDIRAT: u64 = per_arch!("x86_64" => 258, "aarch64" => 34);
+    /// `(dirfd, path, flags)`: removes a file, or with
+    /// [`AT_REMOVEDIR`](super::fcntl::AT_REMOVEDIR) an empty directory; `dirfd` and `path` are as
+    /// for [`OPENAT`].
+    ///
+    /// The name goes at once. The file stays as long as it is open.
+    pub const UNLINKAT: u64 = per_arch!("x86_64" => 263, "aarch64" => 35);
+    /// `(path, mode)`: [`MKDIRAT`] with `AT_FDCWD`; x86_64 only.
+    #[cfg(target_arch = "x86_64")]
+    pub const MKDIR: u64 = 83;
+    /// `(path)`: [`UNLINKAT`] with `AT_FDCWD` and `AT_REMOVEDIR`; x86_64 only.
+    #[cfg(target_arch = "x86_64")]
+    pub const RMDIR: u64 = 84;
+    /// `(path)`: [`UNLINKAT`] with `AT_FDCWD`; x86_64 only.
+    #[cfg(target_arch = "x86_64")]
+    pub const UNLINK: u64 = 87;
 
     // Threads and CPUs, with Linux numbers.
 
@@ -403,6 +428,8 @@ pub mod errno {
     pub const EFBIG: i64 = 27;
     /// No space left on the device (the file system is full).
     pub const ENOSPC: i64 = 28;
+    /// Illegal seek: the terminal has no offset.
+    pub const ESPIPE: i64 = 29;
     /// Broken pipe: the server of a pending call has exited.
     pub const EPIPE: i64 = 32;
     /// A call would deadlock (e.g. a process calling itself).
@@ -411,6 +438,8 @@ pub mod errno {
     pub const ENOSYS: i64 = 38;
     /// File name too long.
     pub const ENAMETOOLONG: i64 = 36;
+    /// Directory not empty.
+    pub const ENOTEMPTY: i64 = 39;
 
     /// The POSIX description of an error number, as `strerror` gives it.
     pub fn describe(errno: i64) -> &'static str {
@@ -438,9 +467,11 @@ pub mod errno {
             EMFILE => "Too many open files",
             EFBIG => "File too large",
             ENOSPC => "No space left on device",
+            ESPIPE => "Illegal seek",
             EPIPE => "Broken pipe",
             EDEADLK => "Resource deadlock avoided",
             ENAMETOOLONG => "File name too long",
+            ENOTEMPTY => "Directory not empty",
             ENOSYS => "Function not implemented",
             _ => "Unknown error",
         }
@@ -524,6 +555,16 @@ pub mod fcntl {
     /// `OPENAT`'s `dirfd` for paths relative to the current directory: HaisuliOS has none, so
     /// they start at the root.
     pub const AT_FDCWD: u64 = -100i64 as u64;
+
+    /// `UNLINKAT`: remove a directory, not a file.
+    pub const AT_REMOVEDIR: u64 = 0x200;
+
+    /// `LSEEK`: the offset counts from the start of the file.
+    pub const SEEK_SET: u64 = 0;
+    /// `LSEEK`: the offset counts from the current one.
+    pub const SEEK_CUR: u64 = 1;
+    /// `LSEEK`: the offset counts from the end of the file.
+    pub const SEEK_END: u64 = 2;
 
     /// `FCNTL`: duplicate onto the lowest free descriptor that is at least `arg`.
     pub const F_DUPFD: u64 = 0;
@@ -1375,8 +1416,8 @@ pub mod svc {
 ///
 /// The operation, the handles and `O_*` flags travel together in the call's first word
 /// ([`Request`](vfs::Request)): so the call's buffer is exactly the thread's data, and the server
-/// copies straight between that and the file. The server can only read the buffer of `OP_OPEN` and
-/// `OP_WRITE`, and only write that of `OP_READ` and `OP_GETDENTS`.
+/// copies straight between that and the file. The server can only read the buffer of `OP_WRITE`
+/// and of a path, and only write that of `OP_READ` and `OP_GETDENTS`.
 pub mod vfs {
     /// Opens the path in the buffer (without a NUL) with `flags`, as `openat` does, under the
     /// handle in the request, which is not in use. A relative path starts at the directory `dir`,
@@ -1391,6 +1432,15 @@ pub mod vfs {
     /// Reads entries of the directory into the buffer, as `getdents64` does; the reply is the
     /// number of bytes, 0 at the end.
     pub const OP_GETDENTS: u64 = 4;
+    /// Moves the offset of the file, as `lseek` does; the reply is the new one. There is no buffer:
+    /// the message carries the arguments `[offset, whence]`.
+    pub const OP_SEEK: u64 = 5;
+    /// Creates the directory whose path is in the buffer, relative to `dir` as for [`OP_OPEN`];
+    /// there is no handle.
+    pub const OP_MKDIR: u64 = 6;
+    /// Removes the file (or, with the flag `AT_REMOVEDIR`, the empty directory) whose path is in
+    /// the buffer, relative to `dir` as for [`OP_OPEN`]; there is no handle.
+    pub const OP_UNLINK: u64 = 7;
 
     /// The most open files in the system: handles are smaller.
     pub const MAX_OPEN: usize = 64;
@@ -1411,9 +1461,9 @@ pub mod vfs {
         pub op: u64,
         /// The file.
         pub handle: u64,
-        /// The directory that a relative path starts at (`OP_OPEN` only).
+        /// The directory that a relative path starts at (for a path).
         pub dir: u64,
-        /// `O_*` flags, of which the lower 32 bits count (`OP_OPEN` only).
+        /// Flags, of which the lower 32 bits count (for a path).
         pub flags: u64,
     }
 

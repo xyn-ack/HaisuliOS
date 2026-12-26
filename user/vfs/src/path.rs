@@ -75,21 +75,14 @@ impl Path {
         parent
     }
 
-    /// If this path lies below directory `dir`: the name of the entry of `dir` that it is in, and
-    /// whether it is deeper down than that entry.
-    pub(crate) fn child_of(&self, dir: &Path) -> Option<(&[u8], bool)> {
+    /// The last component, if this path is an entry of directory `dir` (not one further down).
+    pub(crate) fn name_in(&self, dir: &Path) -> Option<&[u8]> {
         let path = self.as_bytes();
-        let rest = if dir.is_root() {
+        let name = if dir.is_root() {
             path
         } else {
             path.strip_prefix(dir.as_bytes())?.strip_prefix(b"/")?
         };
-        if rest.is_empty() {
-            return None;
-        }
-        Some(match rest.iter().position(|&b| b == b'/') {
-            Some(slash) => (&rest[..slash], true),
-            None => (rest, false),
-        })
+        (!name.is_empty() && !name.contains(&b'/')).then_some(name)
     }
 }

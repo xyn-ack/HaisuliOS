@@ -1517,12 +1517,22 @@ fn install_fd(file: Description, min: u64) -> i64 {
     fd as i64
 }
 
-/// Opens a file (the `openat` system call), whose path is the `len` bytes at user address `path`.
+/// A path in the running task's memory.
+pub(crate) struct UserPath {
+    /// Its address.
+    pub(crate) at: u64,
+    /// Its length, without the NUL at its end.
+    pub(crate) len: u64,
+    /// Whether it starts with `/`.
+    pub(crate) absolute: bool,
+}
+
+/// Has the file system server do `op` on `path`, with `flags`, and with `handle` if it opens it.
 ///
 /// A relative path starts at directory `dirfd` (which must be open: `-EBADF`), or at the root
-/// for [`AT_FDCWD`]; an `absolute` path ignores `dirfd`.
-pub(crate) fn openat(dirfd: u64, path: u64, len: u64, absolute: bool, flags: u64) -> i64 {
-    let dir = if absolute || dirfd == AT_FDCWD {
+/// for [`AT_FDCWD`]; an absolute path ignores `dirfd`.
+fn call_with_path(op: u64, handle: u64, dirfd: u64, path: &UserPath, flags: u64) -> i64 {
+    let dir = if path.absolute || dirfd == AT_FDCWD {
         None
     } else {
         match description(dirfd) {
@@ -1531,16 +1541,27 @@ pub(crate) fn openat(dirfd: u64, path: u64, len: u64, absolute: bool, flags: u64
             dir => dir,
         }
     };
+    let request = vfs::Request {
+        dir: dir.as_ref().map_or(vfs::NO_HANDLE, |dir| dir.0 as u64),
+        flags,
+        ..vfs::Request::new(op, handle)
+    };
+    call_file_server(request, path.at, path.len, Access::ReadOnly, Origin::Kernel)
+}
+
+/// Has the file system server do `op`, which opens nothing, on `path` (see [`openat`]).
+pub(crate) fn path_call(op: u64, dirfd: u64, path: &UserPath, flags: u64) -> i64 {
+    call_with_path(op, vfs::NO_HANDLE, dirfd, path, flags)
+}
+
+/// Opens a file (the `openat` system call): `path`, which starts at directory `dirfd` if it is
+/// relative.
+pub(crate) fn openat(dirfd: u64, path: &UserPath, flags: u64) -> i64 {
     let Some(handle) = files::take() else {
         return -ENFILE;
     };
     let file = Description::hold(handle);
-    let request = vfs::Request {
-        dir: dir.as_ref().map_or(vfs::NO_HANDLE, |dir| dir.0 as u64),
-        flags,
-        ..vfs::Request::new(vfs::OP_OPEN, handle as u64)
-    };
-    match call_file_server(request, path, len, Access::ReadOnly) {
+    match call_with_path(vfs::OP_OPEN, handle as u64, dirfd, path, flags) {
         0 => install_fd(file, 0),
         e => {
             files::free(file.into_reference()); // The server has nothing to close.
@@ -2692,12 +2713,26 @@ pub(crate) fn console_call(op: u64, buf: u64, len: u64, access: Access) -> i64 {
 ///
 /// It is not interruptible: the server never waits for anything but memory.
 pub(crate) fn file_call(op: u64, file: &Description, buf: u64, len: u64, access: Access) -> i64 {
-    call_file_server(vfs::Request::new(op, file.0 as u64), buf, len, access)
+    let request = vfs::Request::new(op, file.0 as u64);
+    call_file_server(request, buf, len, access, Origin::Kernel)
+}
+
+/// Moves the offset of an open file, in the file system server (the `lseek` system call).
+pub(crate) fn file_seek(file: &Description, offset: u64, whence: u64) -> i64 {
+    let request = vfs::Request::new(vfs::OP_SEEK, file.0 as u64);
+    let args = Origin::Forwarded([offset, whence, 0, 0, 0, 0]);
+    call_file_server(request, 0, 0, Access::ReadOnly, args)
 }
 
 /// Makes the call for `request` to the file system server, waiting for it to register first:
 /// during boot, init may be faster.
-fn call_file_server(request: vfs::Request, buf: u64, len: u64, access: Access) -> i64 {
+fn call_file_server(
+    request: vfs::Request,
+    buf: u64,
+    len: u64,
+    access: Access,
+    origin: Origin,
+) -> i64 {
     let server = match FILE_SERVER.load(Ordering::Relaxed) {
         0 => match wait_for_service(svc::VFS, false) {
             tid if tid > 0 => tid as u64,
@@ -2705,13 +2740,5 @@ fn call_file_server(request: vfs::Request, buf: u64, len: u64, access: Access) -
         },
         tid => tid,
     };
-    call(
-        server,
-        request.word(),
-        buf,
-        len,
-        access,
-        false,
-        Origin::Kernel,
-    )
+    call(server, request.word(), buf, len, access, false, origin)
 }

@@ -12,12 +12,12 @@
 //! server ([`task::forward`]), and the calls it makes are in [`memory`].
 
 use crate::arch::{UserContext, UserRegs};
-use crate::task::{self, Access, Why};
+use crate::task::{self, Access, UserPath, Why};
 use crate::{clock, device, irq, memory, serial, vmm};
-use haisuli_abi::errno::{EBADF, EFAULT, ENAMETOOLONG, ENOSYS, ENOTDIR, EPERM};
-#[cfg(target_arch = "x86_64")]
-use haisuli_abi::fcntl::AT_FDCWD;
+use haisuli_abi::errno::{EBADF, EFAULT, ENAMETOOLONG, ENOSYS, ENOTDIR, EPERM, ESPIPE};
 use haisuli_abi::fcntl::PATH_MAX;
+#[cfg(target_arch = "x86_64")]
+use haisuli_abi::fcntl::{AT_FDCWD, AT_REMOVEDIR};
 use haisuli_abi::nr;
 use haisuli_abi::{console, mm, vfs};
 
@@ -43,6 +43,15 @@ pub(crate) extern "C" fn syscall_dispatch(f: &mut UserContext) {
         nr::DUP3 => task::dup3(a0, a1, a2),
         nr::FCNTL => task::fcntl(a0, a1, a2),
         nr::GETDENTS64 => sys_getdents64(a0, a1, a2),
+        nr::LSEEK => sys_lseek(a0, a1, a2),
+        nr::MKDIRAT => sys_path(vfs::OP_MKDIR, a0, a1, 0),
+        nr::UNLINKAT => sys_path(vfs::OP_UNLINK, a0, a1, a2),
+        #[cfg(target_arch = "x86_64")]
+        nr::MKDIR => sys_path(vfs::OP_MKDIR, AT_FDCWD, a0, 0),
+        #[cfg(target_arch = "x86_64")]
+        nr::RMDIR => sys_path(vfs::OP_UNLINK, AT_FDCWD, a0, AT_REMOVEDIR),
+        #[cfg(target_arch = "x86_64")]
+        nr::UNLINK => sys_path(vfs::OP_UNLINK, AT_FDCWD, a0, 0),
         nr::MMAP => task::forward(mm::OP_MMAP, args),
         nr::MUNMAP => task::forward(mm::OP_MUNMAP, args),
         nr::MPROTECT => task::forward(mm::OP_MPROTECT, args),
@@ -142,9 +151,27 @@ fn sys_write(fd: u64, buf: u64, len: u64) -> i64 {
 /// A relative `path` starts at directory `dirfd`, or at the root for
 /// `AT_FDCWD`: there is no current directory.
 fn sys_openat(dirfd: u64, path: u64, flags: u64) -> i64 {
-    match user_string(path, 2 * PATH_MAX) {
-        Ok((len, first)) => task::openat(dirfd, path, len as u64, first == b'/', flags),
+    match user_path(path) {
+        Ok(path) => task::openat(dirfd, &path, flags),
         Err(e) => e,
+    }
+}
+
+/// Has the file system server do `op` on a path (the `mkdirat` and `unlinkat` system calls, and
+/// x86_64's `mkdir`, `rmdir` and `unlink`); `dirfd` and `path` are as for [`sys_openat`].
+fn sys_path(op: u64, dirfd: u64, path: u64, flags: u64) -> i64 {
+    match user_path(path) {
+        Ok(path) => task::path_call(op, dirfd, &path, flags),
+        Err(e) => e,
+    }
+}
+
+/// Moves a file's offset (the `lseek` system call).
+fn sys_lseek(fd: u64, offset: u64, whence: u64) -> i64 {
+    match task::description(fd) {
+        None => -EBADF,
+        Some(file) if file.is_console() => -ESPIPE,
+        Some(file) => task::file_seek(&file, offset, whence),
     }
 }
 
@@ -157,17 +184,18 @@ fn sys_getdents64(fd: u64, buf: u64, len: u64) -> i64 {
     }
 }
 
-/// The length of the NUL-terminated string at user address `ptr` (without the NUL), and its first
-/// byte (the NUL if it is empty).
+/// The NUL-terminated path at user address `ptr`.
 ///
-/// A string that is longer than `max` is `-ENAMETOOLONG`. It is read in aligned pieces, so it may
-/// end right before an unmapped page.
-fn user_string(ptr: u64, max: usize) -> Result<(usize, u8), i64> {
+/// One that is much longer than a path can be is `-ENAMETOOLONG`. It is read in aligned pieces, so
+/// it may end right before an unmapped page.
+fn user_path(ptr: u64) -> Result<UserPath, i64> {
+    /// Longest path that is passed on: normalised, it may be shorter.
+    const MAX: usize = 2 * PATH_MAX;
     /// Bytes read at a time: a page is a multiple of it.
     const PIECE: usize = 64;
-    let mut first = 0;
+    let mut absolute = false;
     let mut len = 0;
-    while len <= max {
+    while len <= MAX {
         let at = ptr.wrapping_add(len as u64);
         let mut piece = [0u8; PIECE];
         let piece = &mut piece[at as usize % PIECE..];
@@ -175,12 +203,16 @@ fn user_string(ptr: u64, max: usize) -> Result<(usize, u8), i64> {
             return Err(-EFAULT);
         }
         if len == 0 {
-            first = piece[0];
+            absolute = piece[0] == b'/';
         }
         if let Some(end) = piece.iter().position(|&b| b == 0) {
             len += end;
-            return if len <= max {
-                Ok((len, first))
+            return if len <= MAX {
+                Ok(UserPath {
+                    at: ptr,
+                    len: len as u64,
+                    absolute,
+                })
             } else {
                 Err(-ENAMETOOLONG)
             };
