@@ -894,10 +894,11 @@ fn spawn(m: &Module) -> Result<u64, program::Error> {
     ))
 }
 
-/// Boot module `index` (in the order the boot loader lists them), for the memory manager: its
-/// data and name.
+/// Boot module `index` (in the order the boot loader lists them), for a privileged task: the
+/// memory manager starts the programs among them, the file system server unpacks the ramdisk.
+/// Returns its data and name.
 pub(crate) fn boot_module(index: u64) -> Result<(&'static [u8], &'static [u8]), i64> {
-    if !table().is_memory_manager() {
+    if !current_privileged() {
         return Err(-EPERM);
     }
     let m = Board::modules().nth(index as usize).ok_or(-ENOENT)?;
@@ -1193,6 +1194,10 @@ fn end_task(t: &mut Table, slot: usize, why: Option<Why>) {
     if Some(slot) == t.mm_slot() {
         // Nobody else knows where any page of memory is.
         panic!("the memory server ended");
+    }
+    if t.services[svc::VFS as usize] == t.tasks[slot].id {
+        // It has the files, and nowhere to get them back from.
+        panic!("the file system server ended");
     }
     t.tasks[slot].life = Life::Dying;
     DYING.fetch_add(1, Ordering::Relaxed);

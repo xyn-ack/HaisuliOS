@@ -161,6 +161,10 @@ user/mm/           memory server: the machine's memory, every address space, pro
   src/program.rs   ELF files, argument blocks and the initial stack
 user/proc/         process server: POSIX processes and signals
   src/signals.rs   dispositions, default actions, signal sets
+user/vfs/          file system server (programs do not use it yet)
+  src/path.rs      paths, normalised
+  src/ramfs.rs     the RAM file system, behind the FileSystem trait
+  src/ramdisk.rs   unpacks the boot ramdisk (ustar)
 user/console/      console server (/sbin/console)
 user/coreutils/    programs for /bin: echo, true, false, nproc
 user/probe_test/   /bin/probe_test: a test program for what the shell cannot reach
@@ -221,7 +225,7 @@ make them safe:
   with `clone` on a stack that no Rust object lives in, and ends it without
   touching that stack once it has said so. `device` accesses a device's
   registers only once the kernel has granted them, and only within them.
-* `user/proc`: handing out its process table, which is too big for the stack,
+* `user/proc` and `user/vfs`: handing out the server's state, which is too big for the stack,
   as a `&'static mut` from a `static`: once, which an atomic flag enforces.
 
 Every other kernel module is checked by the compiler: `main.rs` sets
@@ -237,19 +241,23 @@ The boot loader loads the kernel and a list of **boot modules**: only what it
 takes to load programs from the file system. The kernel starts the first one,
 the **memory server**, as task 1, and hands it the machine's memory (see
 *Memory*): `[kernel] 29577 frames (115 MiB) for the memory server`. The memory
-server starts the other modules that are ELF files, in order: init and the
-process server, as tasks 2 and 3. The process server adopts them as processes,
-with pids in the order they started, so init is pid 1 and the process server
-pid 2; the memory server is no process. A module that is not an ELF file is
-the **ramdisk**, a ustar archive: the kernel unpacks it into its RAM file
-system (see *Files* below), so `/etc/motd` is an ordinary file that init
-opens, and the programs in `/sbin` and `/bin` are ordinary files too.
+server starts the other modules that are ELF files, in order: init, the
+process server and the file system server, as tasks 2, 3 and 4. The process
+server adopts the first two as processes, with pids in the order they started,
+so init is pid 1 and the process server pid 2; the memory server and the file
+system server are no processes. (The process server waits for the file system
+server to register, to know which task it is, so the system does not start
+without that module.) A module that is not an ELF file is the **ramdisk**, a
+ustar archive: the kernel unpacks it into its RAM file system, and the file
+system server into its own (see *Files* below), so `/etc/motd` is an ordinary
+file that init opens, and the programs in `/sbin` and `/bin` are ordinary files
+too.
 
 On x86_64 the boot loader speaks Multiboot v1, which passes any number of
 modules. On arm64 the kernel is a Linux Image, booted as Linux is: the loader
 (QEMU's `-kernel`) enters it at EL1 with the MMU off and the device tree's
 address in `x0`, and passes one initrd, so the modules travel in it as a ustar
-archive, in order (`build/aarch64/boot.tar`: mm, init, proc, initrd.tar). The boot
+archive, in order (`build/aarch64/boot.tar`: mm, init, proc, vfs, initrd.tar). The boot
 code turns on the MMU with the kernel in `TTBR1_EL1` and jumps there; the
 device tree says where the memory, the CPUs, the GIC, the UART and the initrd
 are.
@@ -537,7 +545,7 @@ are system calls, which the kernel forwards to the memory server (see *Memory*).
 | 0x1005 | `ipc_write(client,off,src,len)`   | copy into the client's call buffer (if the call allows) |
 | 0x1006 | `irq_bind(line)`                  | privileged; route an IRQ line to the caller             |
 | 0x1007 | `irq_ack(line)`                   | unmask the line after servicing the device              |
-| 0x1008 | `svc_register(id)`                | privileged; become a well-known service (1 = console, 2 = processes; 3 = memory is the kernel's) |
+| 0x1008 | `svc_register(id)`                | privileged; become a well-known service (1 = console, 2 = processes, 4 = files; 3 = memory is the kernel's) |
 | 0x1009 | `svc_lookup(id)`                  | task id of a registered service                         |
 | 0x100A | `debug_log(buf,len)`              | kernel debug log; never blocks (used for panics)        |
 | 0x100D | `svc_wait(id)`                    | `svc_lookup`, but waits until the service registers     |
@@ -565,8 +573,8 @@ are system calls, which the kernel forwards to the memory server (see *Memory*).
 | 0x1026 | `vm_map_device(space,addr,id,spares)` | memory server; maps the registers of a device granted to the space's task |
 | 0x1027 | `frame_write(frames,n,off,buf,len)` | memory server; fills free frames: its bytes, and zeros around them |
 | 0x1029 | `mem_ranges(out,cap)`             | memory server; the free frames, as ranges (at boot: all of its memory) |
-| 0x102A | `module_info(index,out)`          | memory server; a boot module's size and name            |
-| 0x102B | `module_read(index,off,buf,len)`  | memory server; a boot module's contents                 |
+| 0x102A | `module_info(index,out)`          | privileged; a boot module's size and name               |
+| 0x102B | `module_read(index,off,buf,len)`  | privileged; a boot module's contents                    |
 | 0x102C | `task_space(tid)`                 | memory server; the address space a task runs in         |
 | 0x102D | `vm_copy(from,to,addr,end,frames,n)` | memory server; copies the memory of a range into another address space, in frames (and page tables) from `frames` |
 
@@ -727,6 +735,29 @@ The shell's redirections are built on these: for a command that runs in the
 shell itself, the descriptors it redirects are saved (as copies from
 descriptor 10 up) and restored afterwards; a job applies its redirections in
 the child.
+
+### The file system server
+
+The file system is moving into a user-space server, `user/vfs`. It runs already, but programs do
+not use it yet: their files are the kernel's, and the server's are a second copy, unpacked from
+the same ramdisk (which it reads with `module_read`). Only `/bin/fs_test` calls it.
+
+A client calls the server with the protocol in `abi::vfs`: `OP_OPEN` returns a *handle*, an open
+file description, which `OP_READ`, `OP_WRITE`, `OP_GETDENTS` and `OP_CLOSE` name. Operation,
+handle and `O_*` flags share the call's first word, so the call's buffer is exactly the client's
+data, and `ipc_read` and `ipc_write` copy it straight from and to the pages of the file. A handle
+is good only for the task that opened it. The server does not hear of tasks that end, so their
+handles stay open (a later task with the same id could use them); that comes when the
+kernel, which keeps the descriptors, makes the calls.
+
+Paths, open files and access modes are the server's part (`main.rs`, `path.rs`); what stores the
+files is behind its `FileSystem` trait, with one implementation so far, in RAM (`ramfs.rs`), with
+the limits of the kernel's. Its 8 MiB are touched when the server starts, so that a full machine
+never fails a write to a file, let alone ends the server.
+
+The server is not a POSIX process, so nothing can signal it. If it ends, the files are gone, and
+the kernel panics. It depends on the memory server alone: the memory server and the file system
+server must never call the process server, which calls both.
 
 ```
 haisuli# echo hello > greeting

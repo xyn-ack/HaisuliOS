@@ -8,7 +8,7 @@
 //!
 //! The machine is booted as Linux is ([`crate::arch::aarch64::boot`]): the loader passes the
 //! device tree, which describes the memory, the CPUs, the devices and the initrd. The initrd
-//! holds the boot modules, a ustar archive of them in order (init, the process server, the
+//! holds the boot modules, a ustar archive of them in order (the servers, init and the
 //! ramdisk), since the Linux boot protocol has one initrd only.
 //!
 //! Everything the loader left (the device tree, the initrd) stays reserved for the kernel's

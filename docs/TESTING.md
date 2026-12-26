@@ -76,7 +76,7 @@ case checks.
 
 `/bin/fs_test` does the same for files and descriptors (`test_fs.py`): `fs_test CASE [N]` runs one
 case (`modes`, `offsets`, `buffers`, `limits`, `release`, `list`, `programs`,
-`append N`). The cases check what
+`append N`, and `server` and `handles` for the file system server). The other cases check what
 programs may rely on, whoever implements it, so that they hold while the file system moves out of
 the kernel.
 
@@ -123,6 +123,8 @@ test/test_probe.py        /bin/probe_test: SA_RESTART, faults, task_exit, back-t
                           grants, the monotonic clock, what execve keeps, 1000 execs in a row
 test/test_fs.py           /bin/fs_test: open's flags, shared offsets, bad buffers, limits, files of
                           processes that end, directories in pieces, appends at the same time
+test/test_vfs.py          the file system server, called directly: the same files as the kernel's,
+                          writes, other tasks' handles, bad requests
 test/test_process.py      signals, process groups/sessions, waitpid semantics; jobs signalled
                           the moment they start
 test/test_process_server.py  explicit ("process-server"): process management lives in the

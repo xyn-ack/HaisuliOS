@@ -280,7 +280,10 @@ pub(crate) fn module_info(index: u64, out: u64) -> i64 {
     bytes[..8].copy_from_slice(&(data.len() as u64).to_ne_bytes());
     let n = name.len().min(PROC_NAME_LEN - 1);
     bytes[8..8 + n].copy_from_slice(&name[..n]);
-    if vmm::copy_to_user(my_space(), out, &bytes) {
+    // The pages present: only the memory manager's memory always is.
+    if task::user_buffer(out, bytes.len() as u64, true)
+        && vmm::copy_to_user(my_space(), out, &bytes)
+    {
         0
     } else {
         -EFAULT
@@ -295,7 +298,8 @@ pub(crate) fn module_read(index: u64, offset: u64, buf: u64, len: u64) -> i64 {
     };
     let start = (offset as usize).min(data.len());
     let end = start.saturating_add(len as usize).min(data.len());
-    if vmm::copy_to_user(my_space(), buf, &data[start..end]) {
+    let n = (end - start) as u64;
+    if task::user_buffer(buf, n, true) && vmm::copy_to_user(my_space(), buf, &data[start..end]) {
         (end - start) as i64
     } else {
         -EFAULT

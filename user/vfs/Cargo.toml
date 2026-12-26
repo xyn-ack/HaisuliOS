@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: MIT
+
+[package]
+name = "vfs"
+version = "0.5.0"
+edition = "2021"
+description = "HaisuliOS virtual file system server: files and directories in user space"
+license = "MIT"
+
+[dependencies]
+haisuli-rt = { path = "../rt" }
+
+[lints]
+workspace = true

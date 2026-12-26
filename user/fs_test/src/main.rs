@@ -18,6 +18,9 @@
 //! - `list`: a directory read an entry at a time is the same as read at once.
 //! - `programs`: `execve` runs a file that was just written, and refuses files that are not whole
 //!   programs.
+//! - `server`: the file system server, called directly: it has the same files as the kernel, and
+//!   keeps what is written to it.
+//! - `handles`: what the server refuses: other tasks' handles, bad requests, too many open files.
 //! - `append N`: `N` processes append to a file at the same time: no record is lost or torn.
 
 #![no_std]
@@ -27,15 +30,16 @@
 
 use core::fmt;
 use haisuli_rt::abi::errno::{
-    EACCES, EBADF, EEXIST, EFAULT, EFBIG, EINVAL, EISDIR, EMFILE, ENAMETOOLONG, ENOENT, ENOEXEC,
-    ENOTDIR,
+    EACCES, EBADF, EEXIST, EFAULT, EFBIG, EINVAL, EISDIR, EMFILE, ENAMETOOLONG, ENFILE, ENOENT,
+    ENOEXEC, ENOSYS, ENOTDIR, EPERM,
 };
 use haisuli_rt::abi::fcntl::{
     AT_FDCWD, DIRENT_HEADER, DT_DIR, DT_REG, OPEN_MAX, O_ACCMODE, O_APPEND, O_CREAT, O_DIRECTORY,
     O_EXCL, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY, PATH_MAX,
 };
 use haisuli_rt::abi::signal::SIGKILL;
-use haisuli_rt::abi::{nr, Termination};
+use haisuli_rt::abi::vfs::{self, NO_HANDLE};
+use haisuli_rt::abi::{nr, svc, Termination};
 use haisuli_rt::println;
 use haisuli_rt::sys::{self, Errno, WaitStatus};
 
@@ -91,6 +95,8 @@ fn main(info: haisuli_rt::StartInfo) -> i32 {
         ("release", None) => release(&mut c),
         ("list", None) => list(&mut c),
         ("programs", None) => programs(&mut c),
+        ("server", None) => server(&mut c),
+        ("handles", None) => handles(&mut c),
         ("append", Some(n)) if (1..=WRITERS_MAX).contains(&n) => append(&mut c, n),
         _ => {
             println!("fs_test: bad case or N: {}", case);
@@ -515,15 +521,15 @@ struct Names {
 
 impl Names {
     /// Reads all of directory `path`, with `buf` for `getdents64`.
-    fn read(c: &mut Checks, path: &str, buf: &mut [u8]) -> Option<Names> {
+    fn read(c: &mut Checks, files: &impl Files, path: &str, buf: &mut [u8]) -> Option<Names> {
         let mut names = Names {
             text: [0; 1024],
             len: 0,
             count: 0,
         };
-        let fd = c.need("open a directory", sys::open(path, O_RDONLY | O_DIRECTORY))?;
+        let fd = c.need("open a directory", files.open(path, O_RDONLY | O_DIRECTORY))?;
         loop {
-            let used = c.need("getdents64", sys::getdents(fd, buf))?;
+            let used = c.need("getdents64", files.getdents(fd, buf))?;
             if used == 0 {
                 break;
             }
@@ -539,7 +545,7 @@ impl Names {
                 records = rest;
             }
         }
-        sys::close(fd).ok()?;
+        files.close(fd).ok()?;
         Some(names)
     }
 
@@ -570,8 +576,8 @@ fn list(c: &mut Checks) -> Option<()> {
     // Enough for one entry of `/`, but not for two.
     let mut small = [0u8; 48];
     for dir in ["/", "/etc", "/bin"] {
-        let whole = Names::read(c, dir, &mut large)?;
-        let pieces = Names::read(c, dir, &mut small)?;
+        let whole = Names::read(c, &Kernel, dir, &mut large)?;
+        let pieces = Names::read(c, &Kernel, dir, &mut small)?;
         c.check(
             whole.count > 0 && whole.count == pieces.count && whole.text == pieces.text,
             format_args!(
@@ -580,10 +586,10 @@ fn list(c: &mut Checks) -> Option<()> {
             ),
         );
     }
-    let etc = Names::read(c, "/etc", &mut large)?;
+    let etc = Names::read(c, &Kernel, "/etc", &mut large)?;
     c.same("the new file", etc.count(DT_REG, "fs_test.list"), 1);
     c.same("motd", etc.count(DT_REG, "motd"), 1);
-    let root = Names::read(c, "/", &mut large)?;
+    let root = Names::read(c, &Kernel, "/", &mut large)?;
     c.same("etc, a directory", root.count(DT_DIR, "etc"), 1);
 
     let fd = c.need("open /etc", sys::open("/etc", O_RDONLY))?;
@@ -648,6 +654,291 @@ fn programs(c: &mut Checks) -> Option<()> {
         c.same(what, run(path), Ok(FAILED + errno as i32));
     }
     c.same("the program itself", run(PROGRAM), Ok(0));
+    Some(())
+}
+
+// ---- the server ----------------------------------------------------------------------------------
+
+/// Whoever has files.
+trait Files {
+    fn open(&self, path: &str, flags: u64) -> sys::Result<u64>;
+    fn read(&self, fd: u64, buf: &mut [u8]) -> sys::Result<usize>;
+    fn getdents(&self, fd: u64, buf: &mut [u8]) -> sys::Result<usize>;
+    fn close(&self, fd: u64) -> sys::Result<()>;
+
+    /// Reads `fd` until `buf` is full or the file ends; returns how many bytes.
+    fn read_all(&self, fd: u64, buf: &mut [u8]) -> sys::Result<usize> {
+        let mut len = 0;
+        while len < buf.len() {
+            match self.read(fd, &mut buf[len..])? {
+                0 => break,
+                n => len += n,
+            }
+        }
+        Ok(len)
+    }
+}
+
+/// The files behind the system calls.
+struct Kernel;
+
+impl Files for Kernel {
+    fn open(&self, path: &str, flags: u64) -> sys::Result<u64> {
+        sys::open(path, flags)
+    }
+    fn read(&self, fd: u64, buf: &mut [u8]) -> sys::Result<usize> {
+        sys::read(fd, buf)
+    }
+    fn getdents(&self, fd: u64, buf: &mut [u8]) -> sys::Result<usize> {
+        sys::getdents(fd, buf)
+    }
+    fn close(&self, fd: u64) -> sys::Result<()> {
+        sys::close(fd)
+    }
+}
+
+/// The file system server (its task), called directly: descriptors are its handles.
+struct Vfs(u64);
+
+impl Vfs {
+    fn find(c: &mut Checks) -> Option<Vfs> {
+        c.need("find the server", sys::svc_lookup(svc::VFS))
+            .map(Vfs)
+    }
+
+    fn call(&self, op: u64, handle: u64, flags: u64, buf: &mut [u8]) -> sys::Result<usize> {
+        sys::ipc_call(self.0, vfs::request(op, handle, flags), buf).map(|n| n as usize)
+    }
+
+    /// Opens `path`, which starts at directory `dir` if it is relative.
+    fn open_at(&self, dir: u64, path: &[u8], flags: u64) -> sys::Result<u64> {
+        let mut buf = [0u8; 512];
+        buf[..path.len()].copy_from_slice(path);
+        self.call(vfs::OP_OPEN, dir, flags, &mut buf[..path.len()])
+            .map(|n| n as u64)
+    }
+
+    /// Writes `bytes`, which stay as they are.
+    fn write(&self, handle: u64, bytes: &mut [u8]) -> sys::Result<usize> {
+        self.call(vfs::OP_WRITE, handle, 0, bytes)
+    }
+}
+
+impl Files for Vfs {
+    fn open(&self, path: &str, flags: u64) -> sys::Result<u64> {
+        self.open_at(NO_HANDLE, path.as_bytes(), flags)
+    }
+    fn read(&self, fd: u64, buf: &mut [u8]) -> sys::Result<usize> {
+        self.call(vfs::OP_READ, fd, 0, buf)
+    }
+    fn getdents(&self, fd: u64, buf: &mut [u8]) -> sys::Result<usize> {
+        self.call(vfs::OP_GETDENTS, fd, 0, buf)
+    }
+    fn close(&self, fd: u64) -> sys::Result<()> {
+        self.call(vfs::OP_CLOSE, fd, 0, &mut []).map(drop)
+    }
+}
+
+/// `server`: the server's files.
+fn server(c: &mut Checks) -> Option<()> {
+    const FILE: &str = "/fs_test.server";
+    /// No file is larger.
+    const MAX: usize = 128 * 1024;
+    let vfs = Vfs::find(c)?;
+    let mut mine = [0u8; MAX];
+    let mut its = [0u8; MAX];
+
+    // Both unpacked the same ramdisk.
+    let mut files = 0;
+    for dir in ["/", "/bin", "/etc", "/sbin"] {
+        let names = Names::read(c, &Kernel, dir, &mut mine)?;
+        let same = Names::read(c, &vfs, dir, &mut its)?;
+        c.check(
+            names.count > 0 && names.count == same.count && names.text == same.text,
+            format_args!("{}: {} entries, {} here", dir, same.count, names.count),
+        );
+        let pieces = Names::read(c, &vfs, dir, &mut its[..48])?;
+        c.check(
+            pieces.count == same.count && pieces.text == same.text,
+            format_args!("{}: {} entries in pieces", dir, pieces.count),
+        );
+        let entries = names.text[..names.len].split(|&b| b == 0);
+        for name in entries.filter(|e| e.first() == Some(&DT_REG)) {
+            let mut path = [0u8; 2 * PATH_MAX];
+            let end = dir.len() + name.len();
+            path[..dir.len()].copy_from_slice(dir.as_bytes());
+            path[dir.len()] = b'/';
+            path[dir.len() + 1..end].copy_from_slice(&name[1..]);
+            let path = core::str::from_utf8(&path[..end]).ok()?;
+            let here = c.need("open", Kernel.open(path, O_RDONLY))?;
+            let there = c.need("open at the server", vfs.open(path, O_RDONLY))?;
+            let len = c.need("read", Kernel.read_all(here, &mut mine))?;
+            let got = vfs.read_all(there, &mut its);
+            if got != Ok(len) || mine[..len] != its[..len] {
+                c.check(false, format_args!("{} is not the same", path));
+            }
+            Kernel.close(here).ok()?;
+            vfs.close(there).ok()?;
+            files += 1;
+        }
+    }
+    c.check(files > 10, format_args!("compared {} files", files));
+
+    // Writes of every kind of size: in the message, a bit more, and many pages; all of it is there.
+    let fd = c.need("create", vfs.open(FILE, O_RDWR | O_CREAT | O_EXCL))?;
+    let mut size = 0;
+    for len in [1, 63, 64, 65, 4096, 9999, 70_001] {
+        for (i, b) in mine[1..=len].iter_mut().enumerate() {
+            *b = pattern(size + i);
+        }
+        c.same("write", vfs.write(fd, &mut mine[1..=len]), Ok(len));
+        size += len;
+    }
+    let again = c.need("open it again", vfs.open(FILE, O_RDONLY))?;
+    c.same("read it", vfs.read_all(again, &mut its), Ok(size));
+    c.check(
+        its[..size]
+            .iter()
+            .enumerate()
+            .all(|(i, &b)| b == pattern(i)),
+        format_args!("its {} bytes are the same", size),
+    );
+    vfs.close(again).ok()?;
+    c.check(
+        sys::open(FILE, O_RDONLY) == Err(Errno(ENOENT)),
+        format_args!("the kernel's files are others"),
+    );
+
+    // Emptied under an open file, which then writes at its old offset: zeros before.
+    let cut = c.need("truncate", vfs.open(FILE, O_WRONLY | O_TRUNC))?;
+    c.same("read past the end", vfs.read(fd, &mut its), Ok(0));
+    c.same("write there", vfs.write(fd, &mut [7]), Ok(1));
+    let again = c.need("open it again", vfs.open(FILE, O_RDONLY))?;
+    its.fill(1);
+    c.same("read it", vfs.read_all(again, &mut its), Ok(size + 1));
+    c.check(
+        its[..size].iter().all(|&b| b == 0) && its[size] == 7,
+        format_args!("zeros, and then the byte"),
+    );
+    for fd in [fd, cut, again] {
+        c.same("close", vfs.close(fd), Ok(()));
+    }
+
+    // The largest file.
+    let fd = c.need("truncate", vfs.open(FILE, O_WRONLY | O_TRUNC | O_APPEND))?;
+    c.same("write 5", vfs.write(fd, &mut mine[..5]), Ok(5));
+    c.same("the rest", vfs.write(fd, &mut mine), Ok(MAX - 5));
+    let full = vfs.write(fd, &mut mine[..1]);
+    c.same("too much", full, Err(Errno(EFBIG)));
+    c.same("close", vfs.close(fd), Ok(()));
+
+    // Emptying a file gives its memory back: more often than the server has room for.
+    let times = 100;
+    let rewritten = (0..times).take_while(|_| {
+        let Ok(fd) = vfs.open(FILE, O_WRONLY | O_TRUNC) else {
+            return false;
+        };
+        vfs.write(fd, &mut mine) == Ok(MAX) && vfs.close(fd) == Ok(())
+    });
+    c.same("write it all again", rewritten.count(), times);
+
+    // Two files that grow in turns, each through two handles that append.
+    const TURNS: usize = 20;
+    const PIECE: usize = 3000;
+    const OTHER: &str = "/fs_test.other";
+    let flags = O_RDWR | O_CREAT | O_TRUNC | O_APPEND;
+    let mut open = |path| c.need("open to append", vfs.open(path, flags));
+    let files = [[open(FILE)?, open(FILE)?], [open(OTHER)?, open(OTHER)?]];
+    for turn in 0..TURNS {
+        for (i, handles) in files.iter().enumerate() {
+            let mut piece = [(2 * turn + i) as u8; PIECE];
+            let written = vfs.write(handles[turn % 2], &mut piece);
+            if written != Ok(PIECE) {
+                c.same("append", written, Ok(PIECE));
+            }
+        }
+    }
+    for (i, path) in [FILE, OTHER].into_iter().enumerate() {
+        let fd = c.need("open it again", vfs.open(path, O_RDONLY))?;
+        let len = vfs.read_all(fd, &mut its);
+        c.same("read it", len, Ok(TURNS * PIECE));
+        let mut turns = its[..TURNS * PIECE].chunks(PIECE).enumerate();
+        c.check(
+            turns.all(|(turn, piece)| piece.iter().all(|&b| b as usize == 2 * turn + i)),
+            format_args!("{} has every piece, in order", path),
+        );
+        vfs.close(fd).ok()?;
+    }
+    for fd in files.into_iter().flatten() {
+        c.same("close", vfs.close(fd), Ok(()));
+    }
+    Some(())
+}
+
+/// `handles`: what the server refuses.
+fn handles(c: &mut Checks) -> Option<()> {
+    let vfs = Vfs::find(c)?;
+    let mut byte = [0u8];
+    let mine = c.need("open", vfs.open(MOTD, O_RDONLY))?;
+    let child = in_child(|| {
+        let mut byte = [0u8];
+        let read = vfs.read(mine, &mut byte);
+        let close = vfs.close(mine);
+        i32::from(read != Err(Errno(EBADF)) || close != Err(Errno(EBADF)))
+    });
+    c.same("a handle is of no use to a child", child, Ok(success()));
+    c.same("it is still open here", vfs.read(mine, &mut byte), Ok(1));
+    let written = vfs.write(mine, &mut [0]);
+    c.same("write what is open to read", written, Err(Errno(EBADF)));
+    let below = vfs.open_at(mine, b"x", O_RDONLY);
+    c.same("open relative to a file", below, Err(Errno(ENOTDIR)));
+    c.same("close", vfs.close(mine), Ok(()));
+    c.same("close it again", vfs.close(mine), Err(Errno(EBADF)));
+
+    let etc = c.need("open /etc", vfs.open("/etc", O_RDONLY))?;
+    let motd = c.need("motd in it", vfs.open_at(etc, b"./motd", O_RDONLY))?;
+    c.same("read it", vfs.read(motd, &mut byte), Ok(1));
+    c.same("close", vfs.close(motd), Ok(()));
+    c.same("read /etc", vfs.read(etc, &mut byte), Err(Errno(EISDIR)));
+    c.same("close", vfs.close(etc), Ok(()));
+
+    for (what, handle) in [("no handle", NO_HANDLE), ("one too large", 1 << 20)] {
+        c.same(what, vfs.read(handle, &mut byte), Err(Errno(EBADF)));
+    }
+    let nul = vfs.open_at(NO_HANDLE, b"/etc/motd\0", O_RDONLY);
+    c.same("a path with a NUL", nul, Err(Errno(EINVAL)));
+    let long = vfs.open_at(NO_HANDLE, &[b'x'; PATH_MAX + 1], O_RDONLY);
+    c.same("a long path", long, Err(Errno(ENAMETOOLONG)));
+    let longer = vfs.open_at(NO_HANDLE, &[b'x'; 500], O_RDONLY);
+    c.same("a longer one", longer, Err(Errno(ENAMETOOLONG)));
+    let unknown = vfs.call(99, 0, 0, &mut []);
+    c.same("an unknown request", unknown, Err(Errno(ENOSYS)));
+
+    // Every handle, twice: closing gives them back.
+    for _ in 0..2 {
+        let mut open = [0u64; 256];
+        let mut count = 0;
+        let end = loop {
+            match vfs.open(MOTD, O_RDONLY) {
+                Ok(handle) if count < open.len() => {
+                    open[count] = handle;
+                    count += 1;
+                }
+                end => break end,
+            }
+        };
+        c.same("open too many", end, Err(Errno(ENFILE)));
+        let closed = open[..count].iter().filter(|&&h| vfs.close(h) == Ok(()));
+        c.same("close them all", closed.count(), count);
+    }
+
+    // The boot modules, which the server reads, are not for everybody.
+    let module = sys::module_read(0, 0, &mut byte);
+    c.same("read a boot module", module, Err(Errno(EPERM)));
+    let module = sys::module_info(0).map(|(size, _)| size);
+    c.same("ask about one", module, Err(Errno(EPERM)));
+    let register = sys::svc_register(svc::VFS);
+    c.same("take the server's place", register, Err(Errno(EPERM)));
     Some(())
 }
 

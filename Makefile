@@ -53,17 +53,17 @@ else
 endif
 
 # Boot modules, in order: the memory server, which the kernel starts first and
-# hands the machine's memory to, and which starts the next two; init (pid 1);
-# and the process server, which implements POSIX processes and exec: what it
-# takes to load programs from the file system. Everything else is in the
-# ramdisk, a ustar archive that the kernel unpacks into its RAM file system:
+# hands the machine's memory to, and which starts the next three; init (pid 1);
+# the process server, which implements POSIX processes and exec; and the file
+# system server: what it takes to load programs from the file system.
+# Everything else is in the ramdisk, a ustar archive that the kernel unpacks into its RAM file system:
 # rootfs/ (/etc/motd, /etc/servers), the system servers in /sbin (started by
 # the process server, see /etc/servers) and the programs in /bin.
-PROGRAMS := $(BUILD)/mm $(BUILD)/init $(BUILD)/proc
+PROGRAMS := $(BUILD)/mm $(BUILD)/init $(BUILD)/proc $(BUILD)/vfs
 RAMDISK  := $(BUILD)/initrd.tar
 ifeq ($(ARCH),x86_64)
   # Multiboot passes any number of modules.
-  MODULES := $(BUILD)/mm,$(BUILD)/init,$(BUILD)/proc,$(RAMDISK)
+  MODULES := $(BUILD)/mm,$(BUILD)/init,$(BUILD)/proc,$(BUILD)/vfs,$(RAMDISK)
 else
   # The Linux boot protocol passes one initrd: a ustar archive of the modules, in order.
   BUNDLE  := $(BUILD)/boot.tar
@@ -78,9 +78,8 @@ QEMU_FLAGS := $(MACHINE) -kernel $(IMG) -initrd "$(MODULES)" -m 128M -smp $(CPUS
               -display none -nic none -no-reboot
 
 # The user crates, which build for every architecture.
-USER_CRATES := haisuli-abi haisuli-rt mm init proc console coreutils probe_test smp_test mm_test \
-               fs_test \
-               ipc_bench
+USER_CRATES := haisuli-abi haisuli-rt mm init proc vfs console coreutils probe_test smp_test mm_test \
+               fs_test ipc_bench
 
 .PHONY: all build run debug check bench portcheck rustfmt rustfmtcheck clean
 
@@ -102,7 +101,7 @@ $(IMG): build
 
 # The modules in boot order (not sorted).
 $(BUNDLE): $(PROGRAMS) $(RAMDISK)
-	tar --format=ustar --owner=0 --group=0 -C $(BUILD) -cf $@ mm init proc initrd.tar
+	tar --format=ustar --owner=0 --group=0 -C $(BUILD) -cf $@ mm init proc vfs initrd.tar
 endif
 
 # User programs are loaded by the kernel's own ELF loader: copied as-is.

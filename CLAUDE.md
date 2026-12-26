@@ -34,13 +34,14 @@ cargo clippy --release --workspace --target x86_64-unknown-none
 
 ### Who does what
 
-- **Kernel** (`kernel/`): tasks and threads, one SMP scheduler, IPC, page tables, the frame ownership table, IRQ forwarding, device grants, and (until a VFS exists) the RAM file system and file descriptors. It knows *tasks*, not POSIX processes, and does not allocate memory after boot.
+- **Kernel** (`kernel/`): tasks and threads, one SMP scheduler, IPC, page tables, the frame ownership table, IRQ forwarding, device grants, and (until programs use the file system server) the RAM file system and file descriptors. It knows *tasks*, not POSIX processes, and does not allocate memory after boot.
 - **Memory server** (`user/mm`, the kernel's *memory manager*): frame allocator, address-space layout, demand paging, ELF loading, `mmap`/`munmap`/`mprotect`/`brk`, memory copies for `fork`. The kernel panics if it ends.
 - **Process server** (`user/proc`, the *task manager*, service `PROC`): pids, `fork`/`execve`/`wait4`, zombies, process groups, signals. Starts and restarts the servers listed in `/etc/servers`.
+- **File system server** (`user/vfs`, service `VFS`): files from the ramdisk, in user space. Programs do not use it yet (their files are the kernel's). Not a POSIX process; the kernel panics if it ends.
 - **Console server** (`user/console`): UART driver, line discipline, Ctrl-C to the foreground process group.
 - **init** (`user/init`): pid 1 and the job-control shell. When it exits, the machine powers off.
 
-Boot order matters: the kernel starts `mm` (the first boot module) itself; `mm` starts `init` and `proc`; `proc` starts `/sbin/console` from the ramdisk.
+Boot order matters: the kernel starts `mm` (the first boot module) itself; `mm` starts `init`, `proc` and `vfs`; `proc` waits for `vfs` and starts `/sbin/console` from the ramdisk.
 
 ### How calls travel
 

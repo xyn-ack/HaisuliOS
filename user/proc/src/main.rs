@@ -460,17 +460,19 @@ impl Server {
         })
     }
 
-    /// Adopts the tasks that the memory server started from boot modules: init and this server.
+    /// Adopts the tasks that the memory server started from boot modules and that are processes:
+    /// init and this server.
     ///
     /// They are the only tasks not created by the server, and they are all there before it
     /// registers: the memory server starts them one after the other, and no tasks later. Each
     /// becomes a process with no parent, leading its own session and process group, with pids
-    /// from 1 on in the order they started: init is pid 1. The memory server is no process.
+    /// from 1 on in the order they started: init is pid 1. The memory server and the file system
+    /// server are no processes: this server waits for the latter, to know which task it is.
     fn adopt_boot_tasks(&mut self) {
-        let mm = sys::svc_lookup(svc::MM).unwrap_or(0);
+        let servers = [svc::MM, svc::VFS].map(|id| sys::svc_wait(id).unwrap_or(0));
         let mut slots = self.procs.iter_mut();
         let mut pid = 0;
-        for tid in (1..=MAX_PROCS as u64).filter(|&tid| tid != mm) {
+        for tid in (1..=MAX_PROCS as u64).filter(|tid| !servers.contains(tid)) {
             let Ok(info) = sys::task_info(tid) else {
                 continue;
             };

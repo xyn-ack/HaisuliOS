@@ -320,10 +320,10 @@ pub mod nr {
     pub const MEM_RANGES: u64 = 0x1029;
     /// `(index, out)`: writes the size and name of boot module `index` (from 0, in the order
     /// the boot loader lists them) to `out`: a `u64` and [`PROC_NAME_LEN`](super::PROC_NAME_LEN)
-    /// NUL-padded bytes. `-ENOENT` past the last one.
+    /// NUL-padded bytes. `-ENOENT` past the last one. Privileged tasks only.
     pub const MODULE_INFO: u64 = 0x102A;
     /// `(index, offset, buf, len)`: copies boot module `index` from `offset` on into
-    /// `buf[..len]`, and returns how many bytes it copied (0 at the end).
+    /// `buf[..len]`, and returns how many bytes it copied (0 at the end). Privileged tasks only.
     pub const MODULE_READ: u64 = 0x102B;
     /// `(tid)`: the address space of task `tid`.
     pub const TASK_SPACE: u64 = 0x102C;
@@ -1350,8 +1350,57 @@ pub mod svc {
     /// manager*, the only task that may use the memory calls (`VM_MAP`, ...), and the one it
     /// forwards page faults and the memory system calls to.
     pub const MM: u64 = 3;
+    /// The file system server (see [`vfs`](super::vfs)). The kernel panics if it ends.
+    pub const VFS: u64 = 4;
     /// Number of service slots (ids are `1..MAX`).
     pub const MAX: u64 = 8;
+}
+
+/// File system server protocol (`IPC_CALL` operations).
+///
+/// The operation, an open file's *handle* and `O_*` flags travel together in the call's first word
+/// ([`request`](vfs::request)): so the call's buffer is exactly the client's data, and the server
+/// copies straight between that and the file.
+///
+/// A handle belongs to the task that opened it; another task's is `-EBADF`.
+pub mod vfs {
+    /// Opens the path in the buffer (without a NUL) with `flags`, as `openat` does: a relative path
+    /// starts at the directory `handle`, or at the root for [`NO_HANDLE`]. The reply is the handle
+    /// of the open file.
+    pub const OP_OPEN: u64 = 1;
+    /// Closes `handle`.
+    pub const OP_CLOSE: u64 = 2;
+    /// Reads from `handle` at its offset into the buffer; the reply is the number of bytes, 0 at
+    /// the end of the file.
+    pub const OP_READ: u64 = 3;
+    /// Writes the buffer to `handle` at its offset, or at the end of the file if it was opened with
+    /// `O_APPEND`; the reply is the number of bytes.
+    pub const OP_WRITE: u64 = 4;
+    /// Reads entries of the directory `handle` into the buffer, as `getdents64` does; the reply is
+    /// the number of bytes, 0 at the end.
+    pub const OP_GETDENTS: u64 = 5;
+
+    /// No handle.
+    pub const NO_HANDLE: u64 = (1 << HANDLE_BITS) - 1;
+
+    /// The first word of a call: the operation in the lowest bits, then the handle, then the flags.
+    const OP_BITS: u32 = 8;
+    const HANDLE_BITS: u32 = 24;
+
+    /// The first word of a call for operation `op` on `handle`, with `flags` (of which the lower 32
+    /// bits count).
+    pub const fn request(op: u64, handle: u64, flags: u64) -> u64 {
+        op | (handle & NO_HANDLE) << OP_BITS | flags << (OP_BITS + HANDLE_BITS)
+    }
+
+    /// The operation, handle and flags in the first word of a call.
+    pub const fn parse(word: u64) -> (u64, u64, u64) {
+        (
+            word & ((1 << OP_BITS) - 1),
+            word >> OP_BITS & NO_HANDLE,
+            word >> (OP_BITS + HANDLE_BITS),
+        )
+    }
 }
 
 /// Console server protocol (`IPC_CALL` operations).

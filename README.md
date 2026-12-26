@@ -59,8 +59,8 @@ to files in the kernel's RAM file system or to the terminal; `read` and
 `write` on the terminal are forwarded, as IPC calls, to whichever task
 registered as the console service.
 
-Next to move out of the kernel are the file system and the file descriptors,
-behind a VFS; a libc (a musl port) and more drivers are planned too (see
+Next to move out of the kernel are the file system, whose server (`user/vfs`)
+already runs but is not used by programs yet, and the file descriptors; a libc (a musl port) and more drivers are planned too (see
 [TODO.md](TODO.md)).
 
 ## Layout
@@ -73,6 +73,7 @@ user/rt/          user runtime: entry point, system calls, POSIX process calls, 
                   device access; all of user space's assembly, in src/arch/
 user/mm/          memory server: the frame allocator, address spaces, programs, the memory calls
 user/proc/        process server: POSIX processes, signals and execve
+user/vfs/         file system server: the ramdisk's files in user space (not used by programs yet)
 user/console/     console server (/sbin/console)
 user/init/        init (pid 1): /etc/motd, then a job control shell
 user/coreutils/   programs for /bin: echo, true, false, nproc
@@ -127,14 +128,15 @@ the bare-metal target too; outputs land in `target/x86_64-unknown-none/`.
 Why the `objcopy` step? QEMU's `-kernel` loader only accepts 32-bit ELF files;
 the kernel itself switches to long mode in `kernel/arch/x86_64/boot.rs`.
 QEMU passes the boot modules with
-`-initrd "build/mm,build/init,build/proc,build/initrd.tar"`: the memory server
-must come first. With GRUB you can boot the 64-bit ELF directly:
+`-initrd "build/mm,build/init,build/proc,build/vfs,build/initrd.tar"`: the
+memory server must come first. With GRUB you can boot the 64-bit ELF directly:
 
 ```
 multiboot /boot/haisulios
 module    /boot/mm mm
 module    /boot/init init
 module    /boot/proc proc
+module    /boot/vfs vfs
 module    /boot/initrd.tar initrd
 ```
 
@@ -163,6 +165,8 @@ HaisuliOS 0.5.0 - x86_64 microkernel
 [mm] serving memory: 29577 frames (115 MiB) free, bitmap allocator
 [mm] started task 2 (init): 71 KiB image
 [mm] started task 3 (proc): 49 KiB image
+[mm] started task 4 (vfs): 44 KiB image
+[vfs] serving 12 files from the ramdisk
 [proc] started pid 3 (console) from /sbin/console
 [proc] serving POSIX processes
 [console] serving COM1 (IRQ 4)
@@ -292,8 +296,9 @@ By design for v0.5; [TODO.md](TODO.md) has the plans for them.
 * Memory: only private anonymous memory can be mapped (no files, no
   `MAP_SHARED`); `fork` copies every page that has memory (no copy-on-write);
   there is no swapping (nor a disk to swap to). The memory server is trusted and
-  nothing restarts it: if it ended, the kernel would panic. The file system
-  keeps 8 MiB of its own, and the memory server tracks at most 40 address spaces
+  nothing restarts it: if it ended, the kernel would panic (as for the file
+  system server). The kernel's file system and the file system server each keep
+  8 MiB of their own, and the memory server tracks at most 40 address spaces
   of up to 96 areas each.
 * The kernel debug log and the console server share COM1. Each message, and
   each piece of terminal output, goes out in one piece (the console server

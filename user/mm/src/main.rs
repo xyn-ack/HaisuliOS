@@ -15,7 +15,7 @@
 //!   server to take apart.
 //! - Programs: the server loads every program ([`program`]): for the process server (`execve`, and
 //!   the system servers it starts), which reads the file and passes it along, and, at boot, from
-//!   the boot modules: init and the process server. It copies a process's memory for `fork`.
+//!   the boot modules: init, the process server and the file system server. It copies a process's memory for `fork`.
 //! - The memory calls: the kernel forwards `mmap`, `munmap`, `mprotect` and `brk` to the server,
 //!   and the mapping of a device's registers when a driver is granted one.
 //! - Page faults: the kernel forwards them too, and the server gives the page memory, or the
@@ -383,8 +383,8 @@ impl Server {
         })
     }
 
-    /// Starts the boot modules that are programs, but the first (the server itself): init and
-    /// the process server, privileged, as the kernel used to.
+    /// Starts the boot modules that are programs, but the first (the server itself): init,
+    /// the process server and the file system server, privileged, as the kernel used to.
     fn start_boot_modules(&mut self, bufs: &mut Buffers) {
         let mut seen_self = false;
         let mut index = 0;

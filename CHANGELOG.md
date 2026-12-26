@@ -14,6 +14,11 @@ roadmap are in [TODO.md](TODO.md).
 - `user/fs_test` (`/bin/fs_test`) and `test/test_fs.py`: what programs may rely on of files,
   directories and descriptors, as tests, before the file system moves out of the kernel; and
   `ipc_bench open`, `file-read N` and `file-write N`: what it costs.
+- `user/vfs`: a file system server, a boot module after the process server. It unpacks the ramdisk
+  into its own memory and serves files to calls (`abi::vfs`), as the first step of moving the file
+  system out of the kernel: programs do not use it yet, and until they do the files take 8 MiB
+  twice. The kernel panics if it ends. `module_info` and `module_read` are now for any privileged
+  task.
 - `ipc_reply_recv`: `ipc_reply` and `ipc_recv` in one system call, which every server's loop uses.
 - `vm_copy` (0x102D), for the memory server: copies the memory of a range of one address space into
   another.

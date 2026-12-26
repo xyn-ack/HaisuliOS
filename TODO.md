@@ -30,8 +30,9 @@ today in the [README](README.md).
 3. More programs in `/bin`, moving commands out of the shell; a `PATH`.
 4. Capability-based IPC endpoints; shared memory / page grants (`MAP_SHARED`,
    which the memory server does not support yet), and file-backed `mmap`.
-5. More user-space servers: a VFS, with the RAM file system moving out of the
-   kernel into a file system server; then port musl libc.
+5. More user-space servers: programs' files from the file system server
+   (`user/vfs`, which runs but is not used yet) instead of the kernel's RAM file
+   system; then port musl libc.
 6. Move the fd table out of the kernel (libc/VFS), so that `read`/`write`
    reach servers directly rather than via the kernel.
 7. SMP that scales: per-CPU run queues instead of one lock, the I/O APIC (device

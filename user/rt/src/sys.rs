@@ -1288,7 +1288,7 @@ pub fn mem_ranges(out: &mut [[u64; 2]]) -> Result<usize> {
     check(invoke(Sys::MemRanges(out))).map(|n| n as usize)
 }
 
-/// The size and name of boot module `index` (memory server only).
+/// The size and name of boot module `index` (privileged tasks only).
 pub fn module_info(index: u64) -> Result<(u64, [u8; PROC_NAME_LEN])> {
     let mut out = [0u8; 8 + PROC_NAME_LEN];
     check(invoke(Sys::ModuleInfo {
@@ -1302,7 +1302,7 @@ pub fn module_info(index: u64) -> Result<(u64, [u8; PROC_NAME_LEN])> {
 }
 
 /// Copies boot module `index` from `offset` on into `buf`, and returns how many bytes it copied
-/// (memory server only).
+/// (privileged tasks only).
 pub fn module_read(index: u64, offset: u64, buf: &mut [u8]) -> Result<usize> {
     check(invoke(Sys::ModuleRead { index, offset, buf })).map(|n| n as usize)
 }

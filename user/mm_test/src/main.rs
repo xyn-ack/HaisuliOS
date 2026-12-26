@@ -725,8 +725,8 @@ fn fork_map(c: &mut Checks) {
 
 /// `fork-oom`: a parent whose memory does not fit twice.
 fn fork_oom(c: &mut Checks) {
-    /// Most of the 128 MiB that the tests' machines have: about 115 MiB are free at first.
-    const LEN: u64 = 96 << 20;
+    /// Most of the 128 MiB that the tests' machines have: about 105 MiB are free at first.
+    const LEN: u64 = 88 << 20;
     /// What the machine has left besides: gone, if a failed copy kept its memory.
     const REST: u64 = 12 << 20;
     const TRIES: u64 = 5;

@@ -89,3 +89,10 @@ version = "0.5.0"
 dependencies = [
  "haisuli-rt",
 ]
+
+[[package]]
+name = "vfs"
+version = "0.5.0"
+dependencies = [
+ "haisuli-rt",
+]

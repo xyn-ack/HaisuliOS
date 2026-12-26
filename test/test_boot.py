@@ -39,7 +39,7 @@ def test_kernel_starts_init_and_console_server(sh):
 # Servers log to the same serial line, so their lines can appear anywhere: also between the motd
 # and the prompt, even between two pieces of the motd (on several CPUs, they run at the same time
 # as init).
-LOG_LINE = re.compile(r"\[(?:kernel|mm|proc|console)\] [^\n]*\n")
+LOG_LINE = re.compile(r"\[(?:kernel|mm|proc|vfs|console)\] [^\n]*\n")
 
 
 def test_motd_is_shown_before_the_first_prompt(sh):
