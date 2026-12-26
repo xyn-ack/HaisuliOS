@@ -13,17 +13,18 @@
 //!   heap, its stack and its mappings go. The kernel maps frames into it on the server's behalf
 //!   (`vm_map`), and gives it back once no task uses it any more (`KMSG_SPACE_FREE`), for the
 //!   server to take apart.
-//! - Programs: the server loads every program ([`program`]), from the file system for the
-//!   process server (`execve`, and the system servers it starts) and, at boot, from the boot
-//!   modules: init and the process server. It copies a process's memory for `fork`.
+//! - Programs: the server loads every program ([`program`]): for the process server (`execve`, and
+//!   the system servers it starts), which reads the file and passes it along, and, at boot, from
+//!   the boot modules: init and the process server. It copies a process's memory for `fork`.
 //! - The memory calls: the kernel forwards `mmap`, `munmap`, `mprotect` and `brk` to the server,
 //!   and the mapping of a device's registers when a driver is granted one.
 //! - Page faults: the kernel forwards them too, and the server gives the page memory, or the
 //!   process dies of `SIGSEGV`.
 //!
 //! The server is no POSIX process (the process server does not list it): it serves processes.
-//! It never calls another server (the process server calls it), and it makes no memory calls
-//! itself: its own memory, which the kernel mapped when it started it, never faults.
+//! It never calls another server, because every server needs it for its own memory: so it opens no
+//! files either. And it makes no memory calls itself: its own memory, which the kernel mapped when
+//! it started it, never faults.
 
 #![no_std]
 #![no_main]
@@ -33,9 +34,8 @@
 use core::fmt::{self, Write};
 use frames::{Frames, PAGE};
 use haisuli_rt::abi::errno::EPERM;
-use haisuli_rt::abi::errno::{EACCES, EFAULT, EINVAL, EISDIR, ENODEV, ENOMEM, ENOSYS};
-use haisuli_rt::abi::exec::{self, ARG_MAX};
-use haisuli_rt::abi::fcntl::O_RDONLY;
+use haisuli_rt::abi::errno::{EACCES, EFAULT, EINVAL, ENODEV, ENOMEM, ENOSYS};
+use haisuli_rt::abi::exec::{self, ARG_MAX, PROGRAM_MAX};
 use haisuli_rt::abi::mm::*;
 use haisuli_rt::abi::mman::{
     MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE, MAP_SHARED, PROT_EXEC, PROT_READ, PROT_WRITE, VM_EXEC,
@@ -57,12 +57,11 @@ haisuli_rt::entry!(main);
 /// The most address spaces the server keeps track of: every task's, and the ones being built or
 /// taken apart.
 const MAX_SPACES: usize = 40;
-/// The largest program: the file system's largest file.
-const FILE_MAX: usize = 128 * 1024;
 /// Pages handled in one go (mapping, unmapping, copying).
 const BATCH: usize = 64;
 // So that a segment's bytes, and the arguments, fit in one go wherever in a page they start.
-const _: () = assert!(FILE_MAX < (BATCH - 1) * PAGE as usize && ARGS_SPACE <= BATCH as u64 * PAGE);
+const _: () =
+    assert!(PROGRAM_MAX < (BATCH - 1) * PAGE as usize && ARGS_SPACE <= BATCH as u64 * PAGE);
 /// The widest gap between two areas that one `vm_copy` spans (the kernel looks for memory in it):
 /// what a page table maps.
 const COPY_GAP: u64 = 2 << 20;
@@ -133,7 +132,7 @@ mod table {
 /// Buffers for loading programs.
 pub(crate) struct Buffers {
     /// The program's file (or boot module).
-    file: [u8; FILE_MAX],
+    file: [u8; PROGRAM_MAX],
     /// The argument block.
     block: [u8; ARG_MAX],
     /// The top of the initial stack.
@@ -142,7 +141,7 @@ pub(crate) struct Buffers {
 
 impl Buffers {
     const NEW: Buffers = Buffers {
-        file: [0; FILE_MAX],
+        file: [0; PROGRAM_MAX],
         block: [0; ARG_MAX],
         stack: [0; ARGS_SPACE as usize],
     };
@@ -402,7 +401,7 @@ impl Server {
             }
             let name = name_str(&name);
             let size = size as usize;
-            if size > FILE_MAX || sys::module_read(this, 0, &mut bufs.file[..size]).is_err() {
+            if size > PROGRAM_MAX || sys::module_read(this, 0, &mut bufs.file[..size]).is_err() {
                 log(format_args!(
                     "[mm] cannot start boot module \"{}\": too large",
                     name
@@ -431,27 +430,6 @@ impl Server {
                 )),
             }
         }
-    }
-
-    /// Reads the program at `path` into `buf`; returns its size.
-    fn read_program(path: &[u8], buf: &mut [u8; FILE_MAX]) -> Result<usize, i64> {
-        let path = core::str::from_utf8(path).map_err(|_| -EINVAL)?;
-        let fd = sys::open(path, O_RDONLY).map_err(|e| -e.0)?;
-        let mut len = 0;
-        let read = loop {
-            match sys::read(fd, &mut buf[len..]) {
-                Ok(0) => break Ok(len),
-                Ok(n) => len += n,
-                // `execve` of a directory is `EACCES`.
-                Err(e) if e.0 == EISDIR => break Err(-EACCES),
-                Err(e) => break Err(-e.0),
-            }
-            if len == buf.len() {
-                break Err(-haisuli_rt::abi::errno::ENOEXEC);
-            }
-        };
-        let _ = sys::close(fd);
-        read
     }
 
     // ---- Requests ------------------------------------------------------------------------------
@@ -512,29 +490,26 @@ impl Server {
         }
     }
 
-    /// `OP_LOAD`: builds the address space of the program that the argument block in the call
-    /// buffer names.
+    /// `OP_LOAD`: builds the address space of the program whose argument block and file are in the
+    /// call buffer.
     fn load(&mut self, bufs: &mut Buffers, m: &Message) -> i64 {
         let (client, len) = (m.sender, m.b as usize);
-        if len < LOAD_BLOCK || len - LOAD_BLOCK > ARG_MAX {
+        let flags = m.data[LOAD_FLAGS / 8];
+        let block_len = m.data[LOAD_BLOCK_LEN / 8] as usize;
+        if !(LOAD_FILE..=LOAD_FILE + PROGRAM_MAX).contains(&len) || block_len > ARG_MAX {
             return -EINVAL;
         }
-        let flags = m.data[LOAD_FLAGS / 8];
-        let block = &mut bufs.block[..len - LOAD_BLOCK];
-        match sys::ipc_read(client, LOAD_BLOCK, block) {
-            Ok(n) if n == block.len() => {}
-            _ => return -EINVAL,
+        let block = &mut bufs.block[..block_len];
+        let file = &mut bufs.file[..len - LOAD_FILE];
+        if sys::ipc_read(client, LOAD_BLOCK, block) != Ok(block_len)
+            || sys::ipc_read(client, LOAD_FILE, file) != Ok(file.len())
+        {
+            return -EINVAL;
         }
-        let args = match Args::parse(block) {
-            Ok(args) => args,
-            Err(e) => return e,
-        };
-        let size = match Self::read_program(args.path(), &mut bufs.file) {
-            Ok(size) => size,
-            Err(e) => return e,
-        };
         let privileged = flags & exec::PRIVILEGED != 0;
-        let image = match self.build(&bufs.file[..size], &args, privileged, &mut bufs.stack) {
+        let image = match Args::parse(block)
+            .and_then(|args| self.build(file, &args, privileged, &mut bufs.stack))
+        {
             Ok(image) => image,
             Err(e) => return e,
         };

@@ -25,11 +25,11 @@
 //!   `pause` or `wait4` it sleeps in here with `EINTR`. The restorer of every handler tells the
 //!   server when the handler returns ([`OP_SIGRETURN`]), with the signal mask to restore.
 //!
-//! - Programs: for `execve`, the memory server builds the address space of a program from the
-//!   file system, and the kernel makes the caller's task run it (`task_exec`). At boot, the
-//!   server also starts the system servers listed in [`SERVERS`] (`task_spawn`), such as the
-//!   console server: the ones that are not needed to get this far. They run privileged, with no
-//!   parent, like boot modules.
+//! - Programs: for `execve`, the server reads the program's file and passes it to the memory
+//!   server, which builds the address space (and opens no files itself), and the kernel makes the
+//!   caller's task run it (`task_exec`). At boot, the server also starts the system servers listed
+//!   in [`SERVERS`] (`task_spawn`), such as the console server: the ones that are not needed to
+//!   get this far. They run privileged, with no parent, like boot modules.
 //! - Keeping the system servers running (like MINIX's reincarnation server): when one dies (of a
 //!   signal, a fault or a non-zero exit status), the server starts its program again, as a new
 //!   process. One that exits with status 0 has finished, and stays ended. A server that keeps
@@ -104,8 +104,12 @@ const MAX_QUICK_FAILURES: u32 = 5;
 /// Requests to the memory server: the address spaces of programs and of `fork`'s copies.
 mod memory {
     use super::{ProgramImage, ARG_MAX};
-    use haisuli_rt::abi::errno::E2BIG;
-    use haisuli_rt::abi::mm::{LOAD_BLOCK, LOAD_FLAGS, LOAD_IMAGE, OP_DROP, OP_FORK, OP_LOAD};
+    use haisuli_rt::abi::errno::{E2BIG, EACCES, EINVAL, EISDIR, ENOEXEC};
+    use haisuli_rt::abi::exec::{self, PROGRAM_MAX};
+    use haisuli_rt::abi::fcntl::O_RDONLY;
+    use haisuli_rt::abi::mm::{
+        LOAD_BLOCK, LOAD_BLOCK_LEN, LOAD_FILE, LOAD_FLAGS, LOAD_IMAGE, OP_DROP, OP_FORK, OP_LOAD,
+    };
     use haisuli_rt::abi::svc;
     use haisuli_rt::abi::IMAGE_LEN;
     use haisuli_rt::sys;
@@ -115,20 +119,52 @@ mod memory {
         sys::svc_wait(svc::MM).map_err(|e| -e.0)
     }
 
+    /// The buffer of an [`OP_LOAD`] call: too big for the stack.
+    pub(super) type LoadBuffer = [u8; LOAD_BUFFER_LEN];
+    pub(super) const LOAD_BUFFER_LEN: usize = LOAD_FILE + PROGRAM_MAX;
+
     /// Builds the address space of the program that argument block `block` names, with
     /// `flags` (`exec::PRIVILEGED` for a system server).
-    pub(super) fn load(block: &[u8], flags: u64) -> Result<ProgramImage, i64> {
-        let mut buf = [0u8; LOAD_BLOCK + ARG_MAX];
+    ///
+    /// Fails as `execve` does.
+    pub(super) fn load(
+        buf: &mut LoadBuffer,
+        block: &[u8],
+        flags: u64,
+    ) -> Result<ProgramImage, i64> {
         if block.len() > ARG_MAX {
             return Err(-E2BIG);
         }
+        let size = read_program(exec::path(block)?, &mut buf[LOAD_FILE..])?;
         buf[LOAD_FLAGS..LOAD_FLAGS + 8].copy_from_slice(&flags.to_ne_bytes());
+        buf[LOAD_BLOCK_LEN..LOAD_BLOCK].copy_from_slice(&(block.len() as u64).to_ne_bytes());
         buf[LOAD_BLOCK..LOAD_BLOCK + block.len()].copy_from_slice(block);
-        let len = LOAD_BLOCK + block.len();
-        sys::ipc_call(server()?, OP_LOAD, &mut buf[..len]).map_err(|e| -e.0)?;
+        sys::ipc_call(server()?, OP_LOAD, &mut buf[..LOAD_FILE + size]).map_err(|e| -e.0)?;
         let mut image = [0u8; IMAGE_LEN];
         image.copy_from_slice(&buf[LOAD_IMAGE..LOAD_IMAGE + IMAGE_LEN]);
         Ok(ProgramImage::from_bytes(&image))
+    }
+
+    /// Reads the program at `path` into `buf`; returns its size. One that fills `buf` is too
+    /// large.
+    fn read_program(path: &[u8], buf: &mut [u8]) -> Result<usize, i64> {
+        let path = core::str::from_utf8(path).map_err(|_| -EINVAL)?;
+        let fd = sys::open(path, O_RDONLY).map_err(|e| -e.0)?;
+        let mut len = 0;
+        let read = loop {
+            match sys::read(fd, &mut buf[len..]) {
+                Ok(0) => break Ok(len),
+                Ok(n) => len += n,
+                // `execve` of a directory is `EACCES`.
+                Err(e) if e.0 == EISDIR => break Err(-EACCES),
+                Err(e) => break Err(-e.0),
+            }
+            if len == buf.len() {
+                break Err(-ENOEXEC);
+            }
+        };
+        let _ = sys::close(fd);
+        read
     }
 
     /// Copies the memory of task `task` into a new address space, for `fork`.
@@ -352,6 +388,8 @@ pub(crate) struct Server {
     me: u64,
     /// The system servers that it keeps running.
     servers: [SystemServer; MAX_SERVERS],
+    /// The buffer for loading programs (see [`memory::load`]).
+    load_buffer: memory::LoadBuffer,
 }
 
 /// Writes a line to the kernel debug log.
@@ -395,6 +433,7 @@ impl Server {
         procs: [Proc::UNUSED; MAX_PROCS],
         me: 0,
         servers: [SystemServer::NONE; MAX_SERVERS],
+        load_buffer: [0; memory::LOAD_BUFFER_LEN],
     };
 
     // ---- The table ------------------------------------------------------------
@@ -610,7 +649,7 @@ impl Server {
             Err(e) => return Some(-e.0),
         }
         // Never privileged: only the servers that the server starts are.
-        let image = match memory::load(block, 0) {
+        let image = match memory::load(&mut self.load_buffer, block, 0) {
             Ok(image) => image,
             Err(e) => return Some(e),
         };
@@ -738,7 +777,7 @@ impl Server {
         };
         let mut block = [0u8; ARG_MAX];
         let started = exec::build(path, &[path], &[], &mut block)
-            .and_then(|len| memory::load(&block[..len], exec::PRIVILEGED))
+            .and_then(|len| memory::load(&mut self.load_buffer, &block[..len], exec::PRIVILEGED))
             .and_then(|image| {
                 sys::task_spawn(&image, exec::PRIVILEGED).map_err(|e| {
                     memory::drop_space(image.space);

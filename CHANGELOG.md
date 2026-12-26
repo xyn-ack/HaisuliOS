@@ -46,6 +46,8 @@ roadmap are in [TODO.md](TODO.md).
   (PCIDs on x86_64, if the CPU has them; ASIDs on arm64), instead of forgetting them at every
   switch. Under KVM on x86_64, a call to a server and back takes 0.76 us instead of 1.09, and a page
   fault 3.5 instead of 3.9. The kernel logs at boot whether an x86_64 CPU has the ids.
+- The process server reads the file of a program for `execve` and passes it to the memory server
+  (`OP_LOAD`), which opens no files any more: a file system server will need it for its own memory.
 - The process server logs the end of a process only if its wait status is not 0: a signal, a fault
   or an unsuccessful exit. The serial line made that line most of what a `fork` cost.
 

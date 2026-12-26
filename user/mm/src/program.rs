@@ -14,8 +14,8 @@
 
 use crate::frames::PAGE;
 use crate::space::layout;
-use haisuli_rt::abi::errno::{E2BIG, EINVAL, ENOENT, ENOEXEC};
-use haisuli_rt::abi::exec::{HEADER, STRINGS_MAX};
+use haisuli_rt::abi::errno::{E2BIG, EINVAL, ENOEXEC};
+use haisuli_rt::abi::exec::{self, HEADER, STRINGS_MAX};
 use haisuli_rt::abi::mman::{PROT_EXEC, PROT_READ, PROT_WRITE};
 
 /// `e_machine` of the programs this CPU runs.
@@ -200,27 +200,18 @@ impl<'a> Args<'a> {
         if argc.saturating_add(envc) > STRINGS_MAX {
             return Err(-E2BIG);
         }
-        let rest = &block[HEADER..];
-        let path_end = rest.iter().position(|&b| b == 0).ok_or(BAD)?;
-        let strings = &rest[path_end + 1..];
+        let path = exec::path(block)?;
+        let strings = &block[HEADER + path.len() + 1..];
         let terminated = strings.last().is_none_or(|&b| b == 0);
         if !terminated || strings.iter().filter(|&&b| b == 0).count() != argc + envc {
             return Err(BAD);
         }
-        if path_end == 0 {
-            return Err(-ENOENT);
-        }
         Ok(Args {
-            path: &rest[..path_end],
+            path,
             argc,
             envc,
             strings,
         })
-    }
-
-    /// The path of the program.
-    pub(crate) fn path(&self) -> &'a [u8] {
-        self.path
     }
 
     /// The program's name: the last component of its path.

@@ -16,6 +16,8 @@
 //! - `limits`: the largest file, the longest path and the most descriptors.
 //! - `release`: a process that ends, however it does, closes its files: a leak would run out.
 //! - `list`: a directory read an entry at a time is the same as read at once.
+//! - `programs`: `execve` runs a file that was just written, and refuses files that are not whole
+//!   programs.
 //! - `append N`: `N` processes append to a file at the same time: no record is lost or torn.
 
 #![no_std]
@@ -25,7 +27,8 @@
 
 use core::fmt;
 use haisuli_rt::abi::errno::{
-    EBADF, EEXIST, EFAULT, EFBIG, EINVAL, EISDIR, EMFILE, ENAMETOOLONG, ENOENT, ENOTDIR,
+    EACCES, EBADF, EEXIST, EFAULT, EFBIG, EINVAL, EISDIR, EMFILE, ENAMETOOLONG, ENOENT, ENOEXEC,
+    ENOTDIR,
 };
 use haisuli_rt::abi::fcntl::{
     AT_FDCWD, DIRENT_HEADER, DT_DIR, DT_REG, OPEN_MAX, O_ACCMODE, O_APPEND, O_CREAT, O_DIRECTORY,
@@ -87,6 +90,7 @@ fn main(info: haisuli_rt::StartInfo) -> i32 {
         ("limits", None) => limits(&mut c),
         ("release", None) => release(&mut c),
         ("list", None) => list(&mut c),
+        ("programs", None) => programs(&mut c),
         ("append", Some(n)) if (1..=WRITERS_MAX).contains(&n) => append(&mut c, n),
         _ => {
             println!("fs_test: bad case or N: {}", case);
@@ -597,6 +601,54 @@ fn list(c: &mut Checks) -> Option<()> {
     }
     c.same("which skips nothing", all, etc.count);
     sys::close(fd).ok()
+}
+
+// ---- programs ------------------------------------------------------------------------------------
+
+/// `programs`: what `execve` makes of the contents of files.
+fn programs(c: &mut Checks) -> Option<()> {
+    const PROGRAM: &str = "/bin/echo";
+    const COPY: &str = "/fs_test.program";
+    /// Larger than the program, and no larger than a file can be.
+    const MAX: usize = 128 * 1024;
+    /// What the child exits with if `execve` fails: this and the errno.
+    const FAILED: i32 = 64;
+    let mut file = [0u8; MAX];
+    let fd = c.need("open a program", sys::open(PROGRAM, O_RDONLY))?;
+    let size = c.need("read it", read_all(fd, &mut file))?;
+    sys::close(fd).ok()?;
+    let run = |path: &str| {
+        in_child(|| FAILED + sys::execve(path, &["echo", "  ran"], &[]).0 as i32)
+            .map(|status| status.0 >> 8)
+    };
+
+    c.need("write a copy", create(COPY, &file[..size]))?;
+    c.same("the copy", run(COPY), Ok(0));
+    c.same("from a relative path", run(&COPY[1..]), Ok(0));
+    c.same("through ..", run("/etc/../fs_test.program"), Ok(0));
+    for (what, len) in [
+        ("an empty file", 0),
+        ("a header only", 64),
+        ("half a program", size / 2),
+    ] {
+        c.need("write", create(COPY, &file[..len]))?;
+        c.same(what, run(COPY), Ok(FAILED + ENOEXEC as i32));
+    }
+    // As large as a file can be, and it still starts like a program.
+    c.need("write", create(COPY, &file))?;
+    c.same("a file of 128 KiB", run(COPY), Ok(FAILED + ENOEXEC as i32));
+    file.fill(b'x');
+    c.need("write", create(COPY, &file[..5000]))?;
+    c.same("a text", run(COPY), Ok(FAILED + ENOEXEC as i32));
+    for (what, path, errno) in [
+        ("a directory", "/bin", EACCES),
+        ("a missing file", "/bin/none", ENOENT),
+        ("no path", "", ENOENT),
+    ] {
+        c.same(what, run(path), Ok(FAILED + errno as i32));
+    }
+    c.same("the program itself", run(PROGRAM), Ok(0));
+    Some(())
 }
 
 // ---- append -------------------------------------------------------------------------------------

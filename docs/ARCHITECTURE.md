@@ -431,8 +431,8 @@ architecture, and what goes where in it is the memory server's decision:
 0x0000_7FFF_FFFF_F000  top of stack    (the arguments lie right below)
 ```
 
-The memory server loads every program but itself: it reads the ELF file (from the file system,
-or a boot module), lays out the image, the heap, the stack and the arguments, and fills the
+The memory server loads every program but itself: it reads the ELF file (which the
+process server passes along, or a boot module), lays out the image, the heap, the stack and the arguments, and fills the
 pages that hold bytes of the file, and the arguments'. `mmap` (private anonymous memory, also at
 a fixed address), `munmap`, `mprotect` and `brk` are system calls with their Linux numbers, which
 the kernel forwards to it as calls that the thread makes: their arguments travel with the
@@ -641,8 +641,8 @@ few `u64` words per request:
 * `wait4` and `pause` are answered later: the server keeps the call pending,
   so it never blocks on a client. Several threads of a process may wait at
   once; each gets its own answer.
-* `execve`: the server has the memory server build the new program's address
-  space, then the kernel make the caller's task run it (`task_exec`; see
+* `execve`: the server reads the program's file and has the memory server build
+  its address space, then the kernel make the caller's task run it (`task_exec`; see
   *Programs*), which also ends the process's other threads, and resets the
   caught signals to their default action.
 * `getpid`, `getppid`, `setpgid`, `getpgid`, `setsid`, `getsid`, `kill`, the
@@ -670,8 +670,8 @@ server itself cannot be signalled (`kill` fails with `EPERM`).
 `execve(path, argv, envp)` runs a program from the file system: a static
 ELF executable for the CPU. The runtime sends the process server an *argument
 block* (`abi::exec`: the path, the arguments and the environment, at most
-4 KiB), and the server passes it to the memory server (`abi::mm::OP_LOAD`),
-which reads the file and builds a new address space (the image, the heap, the
+4 KiB). The server reads the program's file and passes both to the memory server
+(`abi::mm::OP_LOAD`), which builds a new address space (the image, the heap, the
 stack and the arguments); then the kernel's `task_exec` makes the task run
 it, and only then gives the task's old one back, so a failed `execve` returns
 to the caller: `ENOENT`, `EACCES` for a directory, `ENOEXEC` for a file that

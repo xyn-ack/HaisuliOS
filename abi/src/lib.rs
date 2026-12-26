@@ -674,8 +674,10 @@ pub mod message {
 /// pointer, and an empty auxiliary vector (`AT_NULL`). The strings lie above them, below
 /// [`USER_STACK_TOP`].
 pub mod exec {
-    use super::errno::{E2BIG, EINVAL};
+    use super::errno::{E2BIG, EINVAL, ENOENT};
 
+    /// A program's file must be smaller than this.
+    pub const PROGRAM_MAX: usize = 128 * 1024;
     /// Most bytes in an argument block.
     pub const ARG_MAX: usize = 4096;
     /// Most arguments and environment strings together.
@@ -708,6 +710,17 @@ pub mod exec {
             len = end;
         }
         Ok(len)
+    }
+
+    /// The path in argument block `block`: `-EINVAL` if the block is malformed, `-ENOENT` if the
+    /// path is empty.
+    pub fn path(block: &[u8]) -> Result<&[u8], i64> {
+        let strings = block.get(HEADER..).ok_or(-EINVAL)?;
+        let end = strings.iter().position(|&b| b == 0).ok_or(-EINVAL)?;
+        if end == 0 {
+            return Err(-ENOENT);
+        }
+        Ok(&strings[..end])
     }
 }
 
@@ -1473,14 +1486,20 @@ pub mod mm {
     /// memory-mapped, `a2` bytes at `a1`: map them into the caller's address space, and reply
     /// with their address.
     pub const OP_MAP_DEVICE: u64 = 6;
-    /// `[image (out), flags, argument block...]`: builds the address space of the program that
-    /// the [argument block](super::exec) names, with its arguments on its stack.
+    /// `[image (out), flags, block length, argument block, file...]`: builds the address space of
+    /// a program from its file (an ELF executable), with the arguments that the
+    /// [argument block](super::exec) lists on its stack.
+    ///
+    /// The caller has read the file: the memory server opens none, because whoever serves files
+    /// needs it for its own memory.
     ///
     /// The [`ProgramImage`](super::ProgramImage) (at [`LOAD_IMAGE`], [`IMAGE_LEN`] bytes) is
     /// for [`TASK_SPAWN`](super::nr::TASK_SPAWN) or [`TASK_EXEC`](super::nr::TASK_EXEC); `flags`
     /// (at [`LOAD_FLAGS`]) takes [`exec::PRIVILEGED`](super::exec::PRIVILEGED), for a system
-    /// server; the block starts at [`LOAD_BLOCK`]. Fails as `execve` does: `ENOENT`, `EACCES`
-    /// for a directory, `ENOEXEC`, `E2BIG`, `ENOMEM`.
+    /// server; the block starts at [`LOAD_BLOCK`] and has as many bytes as the word at
+    /// [`LOAD_BLOCK_LEN`] says; the file starts at [`LOAD_FILE`] and is the rest of the buffer, at
+    /// most [`exec::PROGRAM_MAX`](super::exec::PROGRAM_MAX) bytes. Fails as `execve` does:
+    /// `ENOEXEC`, `E2BIG`, `ENOMEM`.
     pub const OP_LOAD: u64 = 16;
     /// `[task, space (out)]`: copies the memory of task `task` into a new address space, for
     /// [`TASK_FORK`](super::nr::TASK_FORK).
@@ -1498,6 +1517,13 @@ pub mod mm {
     pub const LOAD_IMAGE: usize = 0;
     /// [`OP_LOAD`]: where the flags word is in the call buffer.
     pub const LOAD_FLAGS: usize = IMAGE_LEN;
+    /// [`OP_LOAD`]: where the length of the argument block is in the call buffer.
+    pub const LOAD_BLOCK_LEN: usize = LOAD_FLAGS + 8;
     /// [`OP_LOAD`]: where the argument block starts in the call buffer.
-    pub const LOAD_BLOCK: usize = IMAGE_LEN + 8;
+    pub const LOAD_BLOCK: usize = LOAD_BLOCK_LEN + 8;
+    /// [`OP_LOAD`]: where the program's file starts in the call buffer, after room for the
+    /// largest argument block.
+    pub const LOAD_FILE: usize = LOAD_BLOCK + super::exec::ARG_MAX;
+    // The words come with the message.
+    const _: () = assert!(LOAD_BLOCK <= super::message::DATA_LEN);
 }

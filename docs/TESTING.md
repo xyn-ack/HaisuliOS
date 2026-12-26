@@ -75,7 +75,8 @@ numbers and flags, as a libc would, and what is meant to fault does so in a chil
 case checks.
 
 `/bin/fs_test` does the same for files and descriptors (`test_fs.py`): `fs_test CASE [N]` runs one
-case (`modes`, `offsets`, `buffers`, `limits`, `release`, `list`, `append N`). The cases check what
+case (`modes`, `offsets`, `buffers`, `limits`, `release`, `list`, `programs`,
+`append N`). The cases check what
 programs may rely on, whoever implements it, so that they hold while the file system moves out of
 the kernel.
 

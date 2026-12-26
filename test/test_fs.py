@@ -43,6 +43,10 @@ def test_a_directory_reads_the_same_in_pieces(sh):
     fs_test(sh, "list")
 
 
+def test_execve_runs_written_files_and_refuses_broken_ones(sh):
+    fs_test(sh, "programs")
+
+
 @cpus(4)
 def test_appends_from_several_processes_are_whole(sh):
     fs_test(sh, "append", "4")
