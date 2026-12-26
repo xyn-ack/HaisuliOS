@@ -75,11 +75,10 @@ numbers and flags, as a libc would, and what is meant to fault does so in a chil
 case checks.
 
 `/bin/fs_test` does the same for files and descriptors (`test_fs.py`): `fs_test CASE [N]` runs one
-case (`modes`, `offsets`, `buffers`, `limits`, `release`, `list`, `programs`,
-`append N`, `storage`, `paths`, `killed`, `server`). Most cases check what programs may rely on,
-whoever implements it. `killed` and `server`
-are about the file system server (`test_vfs.py`): what is left of processes that are killed in the
-middle of a call, and that it answers to the kernel alone.
+case (`modes`, `offsets`, `buffers`, `limits`, `release`, `list`, `programs`, `append N`, `storage`,
+`paths`, `killed`, `server`). Most cases check what programs may rely on, whoever implements it.
+`killed` and `server` are about the file system server (`test_vfs.py`): what is left of processes
+that are killed in the middle of a call, and that it answers to the kernel alone.
 
 ## The benchmark
 

@@ -652,9 +652,10 @@ impl ProgramImage {
 ///   reply to), `task` its task, `word0` the operation and `word1` the length of its buffer. The
 ///   data is the start of that buffer as it was when the thread called, with zeros after its end;
 ///   it is all 0 if the server may not read the buffer.
-/// - A call that the kernel makes on a thread's behalf (a forwarded system call, a page fault)
-///   has [`FORWARDED`](message::FORWARDED) set in `flags`, and its six arguments as the data. The
-///   terminal's `read` and `write` do have a buffer, and are not marked.
+/// - A call that the kernel makes on a thread's behalf has [`FORWARDED`](message::FORWARDED) set in
+///   `flags`. To the memory server (a memory system call, a page fault) it has no buffer, and six
+///   arguments as the data; to the file system server it is like a thread's. The terminal's `read`
+///   and `write` are like a thread's too, and are not marked.
 ///
 /// For the memory server, `space` is the address space of the caller's task; 0 for others.
 pub mod message {

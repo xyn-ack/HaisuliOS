@@ -12,8 +12,9 @@ today in the [README](README.md).
   in user-space servers. POSIX processes, signals and `execve` already do
   (the process server), and so do memory management (the memory server: the
   frame allocator, every address space's layout, demand paging, loading
-  programs), the terminal (the console server) and the job control policy
-  (the shell). The file system is out too (`user/vfs`); next are the file descriptors.
+  programs), files (the file system server), the terminal (the console server)
+  and the job control policy (the shell). Next to move out: the file
+  descriptors.
 - **User-space servers for the rest:**
   - more file systems behind the file system server's `FileSystem` trait;
   - libc (a musl port) on the ABI;
@@ -108,4 +109,5 @@ Known limitations (see the README) that are worth fixing on the way:
   memory server's `FrameAllocator`; the boot modules' memory back to the memory server once they
   are loaded; narrower shootdowns (a page, rather than all of an address space's translations);
   the file system server's fixed 8 MiB pool, which could grow as files do.
-- The memory server is trusted and cannot be restarted: the kernel panics if it ends.
+- The memory server and the file system server are trusted and cannot be restarted: the kernel
+  panics if one ends.

@@ -233,7 +233,8 @@ struct Call {
     /// The address space of the caller's task when it called (which the memory manager learns
     /// with the message).
     space: AddressSpace,
-    /// What the message carries: a forwarded call's arguments, or the start of the buffer.
+    /// What the message carries: the arguments of an [`Origin::Forwarded`] call, or the start of
+    /// the buffer.
     data: [u64; message::DATA_WORDS],
 }
 

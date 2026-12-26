@@ -296,9 +296,8 @@ By design for v0.5; [TODO.md](TODO.md) has the plans for them.
   `MAP_SHARED`); `fork` copies every page that has memory (no copy-on-write);
   there is no swapping (nor a disk to swap to). The memory server is trusted and
   nothing restarts it: if it ended, the kernel would panic (as for the file
-  system server). The file system server
-  keeps 8 MiB of its own, and the memory server tracks at most 40 address spaces
-  of up to 96 areas each.
+  system server). The file system server keeps 8 MiB of its own, and the memory
+  server tracks at most 40 address spaces of up to 96 areas each.
 * The kernel debug log and the console server share COM1. Each message, and
   each piece of terminal output, goes out in one piece (the console server
   sends its output through the kernel's transmitter), but log lines can still

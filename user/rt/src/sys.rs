@@ -951,7 +951,8 @@ pub struct Message {
     pub flags: u64,
     /// For the memory server, the address space of the caller's task.
     pub space: u64,
-    /// The start of the client's buffer (as native-endian words), or a forwarded call's arguments.
+    /// The start of the client's buffer (as native-endian words), or the arguments of a
+    /// call forwarded to the memory server.
     pub data: [u64; message::DATA_WORDS],
 }
 const _: () = assert!(size_of::<Message>() == message::WORDS * 8);

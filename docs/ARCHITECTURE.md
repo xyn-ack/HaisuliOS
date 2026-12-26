@@ -241,16 +241,16 @@ The boot loader loads the kernel and a list of **boot modules**: only what it
 takes to load programs from the file system. The kernel starts the first one,
 the **memory server**, as task 1, and hands it the machine's memory (see
 *Memory*): `[kernel] 31580 frames (123 MiB) for the memory server`. The memory
-server starts the other modules that are ELF files, in order: init, the
-process server and the file system server, as tasks 2, 3 and 4. The process
-server adopts the first two as processes, with pids in the order they started,
-so init is pid 1 and the process server pid 2; the memory server and the file
-system server are no processes. (The process server waits for the file system
-server to register, to know which task it is, so the system does not start
-without that module.) A module that is not an ELF file is the **ramdisk**, a
-ustar archive: the file system server unpacks it (see *Files* below), so `/etc/motd` is an ordinary
-file that init opens, and the programs in `/sbin` and `/bin` are ordinary files
-too.
+server starts the other modules that are ELF files, in order: init, the process
+server and the file system server, as tasks 2, 3 and 4. The process server
+adopts the first two as processes, with pids in the order they started, so init
+is pid 1 and the process server pid 2; the memory server and the file system
+server are no processes. (The process server waits for the file system server to
+register, to know which task it is, so the system does not start without that
+module.) A module that is not an ELF file is the **ramdisk**, a ustar archive:
+the file system server unpacks it (see *Files* below), so `/etc/motd` is an
+ordinary file that init opens, and the programs in `/sbin` and `/bin` are
+ordinary files too.
 
 On x86_64 the boot loader speaks Multiboot v1, which passes any number of
 modules. On arm64 the kernel is a Linux Image, booted as Linux is: the loader
@@ -393,16 +393,16 @@ The kernel manages no memory: the **memory server** (`user/mm`) does, and the ke
 mechanisms that need the hardware, and the checks that keep memory isolated whatever the server
 asks for.
 
-**Frames.** At boot the kernel records every frame of RAM in its *frame table* (`frames.rs`),
-takes the few it needs itself, one after another (the memory server's first
-address space, which it builds from the first boot module), and hands all the others to the memory server. It has no frame allocator: the memory server's is its own, a
-`FrameAllocator` (a bitmap that hands out the lowest free frame, so far; another policy, such as
-a buddy allocator, is another implementation, without touching the kernel), and it says what it
-has: `[mm] serving memory: 31580 frames (123 MiB) free, bitmap allocator`. The frame table
-records what each frame is used for: the kernel's own, the memory server's (free, or mapped into
-user space, with a count), or a page table. That is the isolation: user space can only ever map
-the memory server's frames, never the kernel's nor a page table, and the memory server can only
-fill frames that are free.
+**Frames.** At boot the kernel records every frame of RAM in its *frame table* (`frames.rs`), takes
+the few it needs itself, one after another (the memory server's first address space, which it builds
+from the first boot module), and hands all the others to the memory server. It has no frame
+allocator: the memory server's is its own, a `FrameAllocator` (a bitmap that hands out the lowest
+free frame, so far; another policy, such as a buddy allocator, is another implementation, without
+touching the kernel), and it says what it has:
+`[mm] serving memory: 31580 frames (123 MiB) free, bitmap allocator`. The frame table records what each frame is used for: the kernel's own, the memory
+server's (free, or mapped into user space, with a count), or a page table. That is the isolation:
+user space can only ever map the memory server's frames, never the kernel's nor a page table, and
+the memory server can only fill frames that are free.
 
 **Address spaces.** The memory server builds every address space but its own, from its frames: a
 root frame names one (`vm_space_new`), and the kernel maps frames into it on the server's behalf
@@ -588,23 +588,23 @@ forwards it the memory system calls and hands it the address spaces that
 nothing uses any more.
 
 `ipc_recv` delivers, in order: for the memory manager the address spaces that
-nothing uses any more (`[0, KMSG_SPACE_FREE, space, 0]`), for the file system server
-the files that are closed (`[0, KMSG_FILES_CLOSED, handles, 0]`), IRQ notifications
-`[0, KMSG_IRQ, line, 0]` (sender 0 is the kernel and cannot be forged), for
-the task manager the
-reports of ended tasks (`[0, KMSG_TASK_EXIT, tid, 0]` after `task_exit` or the
-end of its last thread, `[0, KMSG_TASK_FAULT, tid, 0]` after a CPU exception),
-mailbox messages `[task, a, b, task]`, then the oldest pending call
-`[client thread, op, len, client task]`. A server may keep a call pending,
-without replying, for as long as it likes. The console server does this for
-`read` until a full line has been typed, and the process server for `pause`
-and `wait4`. If a server exits, its clients' calls fail with `-EPIPE`. A call
-that the kernel makes on a thread's behalf (a forwarded memory system call)
-has no buffer; its message has the flag `FORWARDED` and carries the arguments.
+nothing uses any more (`[0, KMSG_SPACE_FREE, space, 0]`), for the file system
+server the files that are closed (`[0, KMSG_FILES_CLOSED, handles, 0]`), IRQ
+notifications `[0, KMSG_IRQ, line, 0]` (sender 0 is the kernel and cannot be
+forged), for the task manager the reports of ended tasks (`[0, KMSG_TASK_EXIT, tid, 0]`
+after `task_exit` or the end of its last thread, `[0, KMSG_TASK_FAULT, tid, 0]`
+after a CPU exception), mailbox messages `[task, a, b, task]`, then the
+oldest pending call `[client thread, op, len, client task]`. A server may keep a
+call pending, without replying, for as long as it likes. The console server does
+this for `read` until a full line has been typed, and the process server for
+`pause` and `wait4`. If a server exits, its clients' calls fail with `-EPIPE`. The
+message of a call that the kernel makes on a thread's behalf has the flag
+`FORWARDED`: a system call for files, with the program's buffer, or one for
+memory (or a page fault), which has no buffer and carries the arguments.
 
 A message is 14 words (`abi::message`): the four above, the flags, for the
 memory manager the address space of the caller's task, and 64 bytes of data.
-For an explicit call, or a terminal `write`, the data is the start of the
+For an explicit call, or a `write` or `openat`, the data is the start of the
 client's buffer, which the kernel copies when the client calls. So a small
 request, which is nearly every request to the servers, takes no `ipc_read`.
 A server usually ends one request and waits for the next with
